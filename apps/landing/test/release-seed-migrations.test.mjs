@@ -64,6 +64,7 @@ test('the release migrations apply in order and seed published entries', async (
   await db.exec(await migration('044_release_plainer_words.sql'));
   await db.exec(await migration('046_release_sheets_sync.sql'));
   await db.exec(await migration('048_release_connect_existing_sheet.sql'));
+  await db.exec(await migration('049_release_embeds_can_be_shown.sql'));
 
   const rows = await db.query(
     `SELECT slug, status, published_at FROM release
