@@ -6,12 +6,12 @@
   "outputDirectory": "dist",
   "routes": [
     {
-      "src": "/((?!api(?:/|$)).*)",
+      "src": "/((?!api(?:/|$))(?!app(?:/|$))(?!admin(?:/|$))(?!auth(?:/|$)).)*",
       "continue": true,
       "headers": {
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "strict-origin-when-cross-origin",
-        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "frame-ancestors *",
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
         "Strict-Transport-Security": "max-age=31536000"
       }
@@ -30,6 +30,12 @@
       "src": "/((?:app|admin|auth)(?:/|$).*)",
       "dest": "/private.html",
       "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        "Strict-Transport-Security": "max-age=31536000",
         "X-Robots-Tag": "noindex, nofollow"
       }
     },
