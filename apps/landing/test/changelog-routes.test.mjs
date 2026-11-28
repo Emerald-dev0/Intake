@@ -1,6 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
+import { DEFAULT_SITE_URL } from '../src/lib/site-url.ts';
 
 /**
  * The changelog at the address a release document is served from.
@@ -14,7 +15,9 @@ import { JSDOM } from 'jsdom';
  * application fails here.
  */
 
-const dom = new JSDOM('<div id="root"></div>', { url: 'https://intake.test/changelog', pretendToBeVisual: true });
+// Serve this suite from Intake's own origin: an unknown address is only a 404 on the site's own
+// host. A preview host that re-serves the document gets the homepage instead (see preview-fallback).
+const dom = new JSDOM('<div id="root"></div>', { url: `${DEFAULT_SITE_URL}/changelog`, pretendToBeVisual: true });
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
 globalThis.location = dom.window.location;

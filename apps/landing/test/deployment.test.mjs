@@ -27,7 +27,8 @@ test('deployment routes reserve API before the generic SPA fallback', async () =
   assert.ok(headerRule, 'frontend documents must carry baseline security headers');
   assert.equal(headerRule.dest, undefined, 'a header rule must not rewrite the request');
   assert.equal(headerRule.continue, true, 'a header rule must let routing continue');
-  assert.equal(headerRule.headers['X-Frame-Options'], 'DENY');
+  assert.equal(headerRule.headers['X-Frame-Options'], undefined, 'public documents must be framable, or a preview tool and an embed are both refused');
+  assert.equal(headerRule.headers['Content-Security-Policy'], 'frame-ancestors *');
   assert.equal(headerRule.headers['Referrer-Policy'], 'strict-origin-when-cross-origin');
   assert.equal(headerRule.headers['Strict-Transport-Security'], 'max-age=31536000');
   assert.ok(apiRule, 'API requests must proxy to the backend');
@@ -39,6 +40,8 @@ test('deployment routes reserve API before the generic SPA fallback', async () =
   assert.equal(apiRule.dest, '${BACKEND_URL}/api/$1');
   assert.equal(apiRule.headers['Cache-Control'], 'no-store');
   assert.equal(privateRule.headers['X-Robots-Tag'], 'noindex, nofollow');
+  assert.equal(privateRule.headers['X-Frame-Options'], 'DENY', 'sign-in, workspace and admin documents stay unframable');
+  assert.equal(privateRule.headers['Content-Security-Policy'], "frame-ancestors 'none'");
   assert.equal(config.routes.indexOf(headerRule), 0, 'headers are applied before any routing decision');
   assert.ok(config.routes.indexOf(headerRule) < config.routes.indexOf(apiRule));
   assert.ok(config.routes.indexOf(apiRule) < config.routes.indexOf(privateRule));
@@ -61,6 +64,23 @@ test('deployment routes reserve API before the generic SPA fallback', async () =
     assert.ok(privatePage.test(route), `${route} must use the private document`);
   }
   for (const route of ['/', '/about', '/faq', '/pricing']) assert.ok(publicPage.test(route), `${route} must use the public document`);
+
+  // Each header rule owns a disjoint set of paths, so no response can be told to be both framable
+  // and unframable. Public pages and the embed are framable on purpose; nothing private is.
+  const publicHeader = new RegExp(`^${headerRule.src}$`);
+  const privateHeader = new RegExp(`^${privateRule.src}$`);
+  for (const route of ['/', '/pricing', '/trust', '/embed/forms/demo/sign-up', '/forms/demo/sign-up']) {
+    assert.ok(publicHeader.test(route), `${route} is a public document and keeps the framable header rule`);
+    assert.ok(!privateHeader.test(route), `${route} must not pick up the private header rule`);
+  }
+  for (const route of ['/app', '/app/connections', '/admin', '/auth/sign-in', '/auth/sign-up']) {
+    assert.ok(privateHeader.test(route), `${route} belongs to the private header rule`);
+    assert.ok(!publicHeader.test(route), `${route} must not be framable`);
+  }
+  for (const route of ['/api', '/api/me', '/api/auth/get-session']) {
+    assert.ok(!publicHeader.test(route), `${route} keeps the API headers, not the document ones`);
+    assert.ok(!privateHeader.test(route));
+  }
 });
 
 test('production Vite output serves direct and repeated document requests; API proxy preserves methods, queries and cookies', async () => {

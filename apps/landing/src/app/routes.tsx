@@ -1,5 +1,6 @@
 import { lazy } from 'react';
 import { type RouteObject, Navigate, useParams } from 'react-router-dom';
+import { DEFAULT_SITE_URL } from '../lib/site-url.ts';
 import { ProtectedLayout } from './layouts/ProtectedLayout';
 import { WorkspaceLayout } from './layouts/WorkspaceLayout';
 
@@ -46,6 +47,43 @@ const AdminReleasePreviewPage = lazy(() => import('../admin/AdminReleasePreviewP
 const AdminMailPage = lazy(() => import('../admin/AdminMailPage'));
 function NotFoundPage() {
   return <main className="workspace-status"><h1>Page not found</h1><a href="/">Back to Intake</a></main>;
+}
+
+/**
+ * Where this build believes it lives. `VITE_SITE_URL` wins, the documented default is the fallback,
+ * so a staging deployment is a different origin on purpose.
+ */
+const CANONICAL_ORIGIN = (() => {
+  try {
+    return new URL(DEFAULT_SITE_URL).origin;
+  } catch {
+    return DEFAULT_SITE_URL;
+  }
+})();
+
+function servedFromOurOwnOrigin(): boolean {
+  if (typeof window === 'undefined') return true;
+  const origin = window.location?.origin ?? '';
+  // A sandboxed document (`srcdoc`, a proxy that re-hosts our HTML) has no usable origin at all.
+  if (!origin || origin === 'null') return false;
+  return origin === CANONICAL_ORIGIN;
+}
+
+/**
+ * The catch-all, with one deliberate exception.
+ *
+ * On Intake's own origin an unknown address is a real 404: a mistyped link should say so rather
+ * than quietly show the front page. Preview hosts are different. A tool that fetches this document
+ * and re-serves it — under a proxy path, or inside a sandboxed frame — leaves the router with a
+ * pathname that belongs to the tool, not to Intake, and every address it knows becomes unreachable
+ * while the reader is looking at a page about to be judged by its typography. Those hosts get the
+ * homepage, which is the page a preview is asking for.
+ *
+ * Nothing about this changes what `/app`, `/admin` and `/auth` do: their own catch-alls stay strict,
+ * and the deployment still refuses to frame those documents at all.
+ */
+function UnmatchedAddress() {
+  return servedFromOurOwnOrigin() ? <NotFoundPage /> : <LandingPage />;
 }
 
 /** Reads the address of a hosted form out of the route and renders it. */
@@ -126,5 +164,5 @@ export const routes: RouteObject[] = [
       { path: '*', element: <NotFoundPage /> },
     ] },
   ] },
-  { path: '*', element: <NotFoundPage /> },
+  { path: '*', element: <UnmatchedAddress /> },
 ];
