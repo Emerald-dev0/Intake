@@ -1,8 +1,9 @@
 /**
  * The public landing page.
  *
- * The previous homepage lives on in `src/marketing/MarketingHome.tsx` — every section it used is
- * still exported — but the route now renders the redesigned page, whose only dependencies are the
- * same content modules, plan catalogue and provider marks the rest of the site uses.
+ * This is `src/marketing/MarketingHome.tsx`: the page that was live before the redesign. The
+ * redesigned page is kept in `src/landing/` and is no longer routed; bringing it back is one line
+ * here, plus its stylesheet in `main.tsx`. Its own stylesheets (`hero.css`, `home.css`) are
+ * imported by `main.tsx` alongside this route, because without them the page has no layout at all.
  */
-export { default } from './landing/Landing';
+export { default } from './marketing/MarketingHome';
