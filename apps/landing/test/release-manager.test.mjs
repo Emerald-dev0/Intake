@@ -405,6 +405,7 @@ const RELEASE_MIGRATIONS = [
   '044_release_plainer_words.sql',
   '046_release_sheets_sync.sql',
   '048_release_connect_existing_sheet.sql',
+  '049_release_embeds_can_be_shown.sql',
 ];
 
 async function readReleaseMigrations() {
