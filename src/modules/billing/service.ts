@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import type { CreditService } from '../credits/service.ts';
 import type { EntitlementPlanId } from '../plans/plans.ts';
-import { PLANS, entitlementPlanFor, type BillingPlanId, type CreditPackId } from '../plans/plans.ts';
+import { PLANS, entitlementPlanFor, type BillingCurrency, type BillingPlanId, type CreditPackId } from '../plans/plans.ts';
 import { effectiveCreditPackDefinition, effectivePlanDefinition } from '../plans/settings.ts';
 // Amounts honour admin overrides from billing_settings.
 const planDefinition = effectivePlanDefinition;
@@ -468,7 +468,7 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
       await options.store.createPayment({
         userId: input.userId,
         amountCents: input.amountCents,
-        currency: input.currency as any,
+        currency: input.currency as BillingCurrency,
         purpose: input.purpose,
         provider: 'bachs',
         providerTransactionId: input.providerTransactionId,
@@ -482,7 +482,7 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
       await options.store.createPayment({
         userId: input.userId,
         amountCents: input.amountCents ?? 0,
-        currency: (input.currency ?? 'USD') as any,
+        currency: (input.currency ?? 'USD') as BillingCurrency,
         purpose: input.purpose,
         provider: 'bachs',
         providerTransactionId: input.providerTransactionId,
