@@ -1,0 +1,71 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "npm ci",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "routes": [
+    {
+      "src": "/((?!api(?:/|$))(?!app(?:/|$))(?!admin(?:/|$))(?!auth(?:/|$)).)*",
+      "continue": true,
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Content-Security-Policy": "frame-ancestors *",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        "Strict-Transport-Security": "max-age=31536000"
+      }
+    },
+    {
+      "src": "/api(?:/(.*))?$",
+      "dest": "${BACKEND_URL}/api/$1",
+      "env": [
+        "BACKEND_URL"
+      ],
+      "headers": {
+        "Cache-Control": "no-store"
+      }
+    },
+    {
+      "src": "/((?:app|admin|auth)(?:/|$).*)",
+      "dest": "/index.html",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        "Strict-Transport-Security": "max-age=31536000",
+        "X-Robots-Tag": "noindex, nofollow"
+      }
+    },
+    {
+      "src": "/changelog/?$",
+      "dest": "${BACKEND_URL}/api/pages/changelog",
+      "env": [
+        "BACKEND_URL"
+      ]
+    },
+    {
+      "src": "/changelog/([a-z0-9]+(?:-[a-z0-9]+)*)/?$",
+      "dest": "${BACKEND_URL}/api/pages/changelog/$1",
+      "env": [
+        "BACKEND_URL"
+      ]
+    },
+    {
+      "src": "/(robots\\.txt|sitemap\\.xml|llms\\.txt)$",
+      "dest": "${BACKEND_URL}/api/site/$1",
+      "env": [
+        "BACKEND_URL"
+      ]
+    },
+    {
+      "handle": "filesystem"
+    },
+    {
+      "src": "/((?!api(?:/|$)).*)",
+      "dest": "/index.html"
+    }
+  ]
+}

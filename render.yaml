@@ -1,16 +1,15 @@
 # Render blueprint for the Intake API.
 #
 # Nothing here is a secret: every credential uses `sync: false`, which prompts the operator in the
-# Render dashboard and stores the value encrypted. `npm run preflight` (from apps/landing) verifies
+# Render dashboard and stores the value encrypted. `npm run preflight` verifies
 # the resulting environment without printing any value.
 #
 # Apply to the existing API service; do not create a second frontend on Render. The frontend is
-# Vercel-only (`apps/landing/vercel.json`), and Render deliberately returns 404 for frontend routes.
+# Vercel-only (`vercel.json`), and Render deliberately returns 404 for frontend routes.
 services:
   - type: web
     name: intake-api
     runtime: node
-    rootDir: apps/landing
     buildCommand: npm ci
     startCommand: npm start
     # Liveness only: this stays 200 even when PostgreSQL is briefly unreachable, so a database blip
