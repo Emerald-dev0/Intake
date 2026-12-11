@@ -1,0 +1,49 @@
+.pb-head { display: grid; grid-template-columns: 1fr 1.35fr; gap: 40px; align-items: center; }
+.pb-pill {
+  justify-self: start; margin: 0; padding: 8px 16px; border-radius: 999px; background: #fff;
+  font: 500 13px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--neutral-600);
+}
+.pb-title { margin: 0; font: 700 clamp(30px, 5.4vw, 68px)/1.06 var(--sans); letter-spacing: -.045em; color: var(--site-ink); }
+.pb-mark {
+  display: inline-grid; place-items: center; width: .86em; height: .86em; margin: 0 .06em; border-radius: 26%;
+  vertical-align: -.1em; background: #fff; color: var(--site-ink);
+  box-shadow: 0 0 0 1px var(--site-line), 0 6px 14px -6px rgba(62, 16, 7, .35);
+}
+.pb-mark svg { width: 74%; height: 74%; }
+.pb-card { margin-top: clamp(40px, 6vw, 80px); padding: clamp(12px, 1.6vw, 20px); border-radius: clamp(24px, 3vw, 36px); background: var(--neutral-100); }
+.pb-tag {
+  display: inline-flex; align-items: center; padding: 6px 14px; border-radius: 999px; background: #fff;
+  font-size: 14px; font-weight: 500; color: var(--neutral-700); box-shadow: 0 1px 2px rgba(23, 22, 20, .06), 0 0 0 1px rgba(23, 22, 20, .04);
+}
+.pb-card > .pb-tag { margin: 12px 0 0 12px; }
+.pb-quote { max-width: 780px; margin: 0 auto; padding: clamp(32px, 5vw, 64px) 8px clamp(48px, 9vw, 128px); }
+.pb-quote blockquote { display: flex; gap: 16px; margin: 0; }
+.pb-quote blockquote svg { flex: none; margin-top: 4px; color: var(--site-ink); }
+.pb-quote blockquote p { margin: 0; font-size: clamp(18px, 2.4vw, 30px); line-height: 1.4; letter-spacing: -.015em; color: var(--site-ink); }
+.pb-quote figcaption { display: flex; align-items: center; gap: 14px; margin-top: 28px; padding-left: 44px; }
+.pb-avatar { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: var(--site-brand); color: var(--site-on-brand); font-size: 20px; font-weight: 700; box-shadow: 0 0 0 2px #fff; }
+.pb-quote figcaption b { display: block; font-size: 17px; font-weight: 600; color: var(--site-ink); }
+.pb-quote figcaption small { display: block; font-size: 15px; color: var(--site-muted); }
+.pb-solutions { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.pb-solution { display: flex; flex-direction: column; min-height: 340px; padding: 32px; border-radius: 28px; background: var(--neutral-200); }
+.pb-solution .pb-tag { align-self: flex-start; }
+.pb-solution__text { max-width: 520px; margin: auto 0 0; font-size: clamp(16px, 1.7vw, 22px); line-height: 1.45; color: var(--site-ink); }
+.pb-soft { color: var(--neutral-600); }
+.pb-solution__hash { margin: 48px 0 0; font-size: 17px; color: var(--site-ink); }
+.pb-solution__hash span { color: var(--neutral-600); }
+
+@media (max-width: 768px) {
+  .pb-head { grid-template-columns: 1fr; gap: 20px; text-align: center; }
+  .pb-pill { justify-self: center; font-size: 12px; }
+    .pb-solutions { grid-template-columns: 1fr; gap: 12px; }
+  .pb-solution { min-height: 200px; padding: 20px; border-radius: 20px; }
+  .pb-solution__text { margin-top: 32px; }
+  .pb-solution__hash { margin-top: 32px; font-size: 14px; }
+  .pb-tag { padding: 4px 12px; font-size: 12px; }
+  .pb-quote blockquote { gap: 12px; }
+  .pb-quote blockquote svg { width: 22px; height: 22px; }
+  .pb-quote figcaption { padding-left: 34px; margin-top: 22px; }
+  .pb-avatar { width: 40px; height: 40px; font-size: 16px; }
+  .pb-quote figcaption b { font-size: 14px; }
+  .pb-quote figcaption small { font-size: 13px; }
+}

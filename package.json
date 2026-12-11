@@ -1,5 +1,62 @@
 {
+  "name": "intake",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  },
+  "scripts": {
+    "dev": "vite",
+    "dev:api": "node --disable-warning=ExperimentalWarning --watch src/server/index.ts",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview",
+    "start": "NODE_ENV=production node --disable-warning=ExperimentalWarning src/server/index.ts",
+    "typecheck": "tsc -p . && tsc -p tsconfig.server.json",
+    "check": "npm run typecheck && npm run check:rules",
+    "check:rules": "node --disable-warning=ExperimentalWarning scripts/check.ts",
+    "test": "vite build --logLevel warn && tsx --test test/*.test.mjs test/*.test.ts",
+    "preflight": "node --disable-warning=ExperimentalWarning src/server/preflight.ts",
+    "verify:production": "node tools/verify-production.mjs",
+    "db:generate": "auth generate --config src/modules/auth/auth.ts --output db/auth.sql --yes",
+    "db:migrate": "auth migrate --config src/modules/auth/auth.ts --yes",
+    "db:migrate:intake": "node --disable-warning=ExperimentalWarning db/migrate.ts",
+    "ai:ask": "node --disable-warning=ExperimentalWarning scripts/ask-intake.ts",
+    "launch:mail": "node --disable-warning=ExperimentalWarning scripts/send-waitlist-launch.ts",
+    "email:doctor": "node --disable-warning=ExperimentalWarning scripts/email-doctor.ts",
+    "email:reconcile": "node --disable-warning=ExperimentalWarning scripts/email-reconcile.ts",
+    "prepare": "git config core.hooksPath .githooks || true",
+    "reviewer:create": "node --disable-warning=ExperimentalWarning scripts/create-reviewer.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "@hugeicons/core-free-icons": "^4.4.0",
+    "@hugeicons/react": "^1.1.10",
+    "better-auth": "1.7.6",
+    "dotenv": "^18.0.4",
+    "express": "^4.22.3",
+    "lenis": "^1.3.29",
+    "motion": "^13.4.4",
+    "pg": "^8.23.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "react-router-dom": "^7.18.4",
+    "recharts": "^2.15.4"
+  },
   "devDependencies": {
-    "playwright": "^1.64.0"
+    "@electric-sql/pglite": "^0.5.9",
+    "@types/express": "^4.17.25",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "auth": "1.7.6",
+    "jsdom": "^30.1.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.1"
+  },
+  "engines": {
+    "node": "22.x"
   }
 }

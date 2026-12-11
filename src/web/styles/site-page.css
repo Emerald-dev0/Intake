@@ -1,0 +1,134 @@
+/* Lumo's page shell (page-shell.css) with Intake's warm band in place of Lumo's sky. */
+.sp-hero {
+  position: relative; isolation: isolate; overflow: hidden; min-height: 420px; padding: 136px 20px 64px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+  background:
+    repeating-radial-gradient(circle at 50% 140%, rgba(255, 255, 255, .22) 0 1px, transparent 1.5px 28px),
+    linear-gradient(180deg, var(--orange-300) 0%, var(--orange-200) 42%, var(--orange-100) 68%, var(--site-bg, var(--neutral-50)) 100%);
+}
+.sp-hero__inner { position: relative; z-index: 1; width: 100%; max-width: 760px; display: flex; flex-direction: column; align-items: center; }
+.sp-title { margin: 0; font: 700 clamp(36px, 5vw, 56px)/1.04 var(--sans); letter-spacing: -.04em; color: var(--site-ink); text-wrap: balance; }
+.sp-intro { margin: 16px 0 0; max-width: 36em; font-size: 17px; line-height: 1.55; font-weight: 500; color: var(--neutral-800); text-wrap: pretty; }
+.sp-updated { margin: 14px 0 0; font-size: 13.5px; font-weight: 500; color: var(--neutral-700); }
+.sp-main { width: 100%; max-width: 760px; margin: 0 auto; padding: 56px 20px 120px; }
+.sp-main--wide { max-width: 1180px; }
+
+.sp-prose { font-size: 16.5px; line-height: 1.7; color: var(--neutral-700); }
+.sp-prose h2 { margin: 48px 0 12px; font-size: 26px; font-weight: 700; line-height: 1.2; letter-spacing: -.025em; color: var(--site-ink); scroll-margin-top: 96px; }
+.sp-prose > h2:first-child, .sp-prose article > section:first-child > h2 { margin-top: 0; }
+.sp-prose h3 { margin: 28px 0 8px; font-size: 19px; font-weight: 700; line-height: 1.3; letter-spacing: -.015em; color: var(--site-ink); }
+.sp-prose p { margin: 0 0 14px; }
+.sp-prose p:last-child { margin-bottom: 0; }
+.sp-prose ul, .sp-prose ol { margin: 0 0 16px; padding-left: 22px; display: grid; gap: 8px; }
+.sp-prose strong { color: var(--site-ink); }
+.sp-prose a { color: var(--site-accent-text); font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+.sp-toc { margin-bottom: 32px; padding: 20px 24px; border-radius: 20px; background: var(--neutral-100); }
+.sp-toc__title { margin: 0 0 10px; font-size: 13px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--neutral-600); }
+.sp-toc ol { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 15px; }
+.sp-toc a { color: var(--site-accent-text); font-weight: 600; }
+.sp-note { margin: 22px 0; padding: 16px 18px; border-radius: 16px; background: var(--orange-50); font-size: 15px; line-height: 1.6; color: var(--site-ink); }
+.sp-note p { margin: 0; }
+
+@media (max-width: 560px) {
+  .sp-hero { min-height: 300px; padding: 104px 16px 44px; }
+  .sp-title { font-size: 34px; }
+  .sp-intro { font-size: 15px; }
+  .sp-main { padding: 36px 16px 80px; }
+  .sp-prose { font-size: 15.5px; }
+  .sp-prose h2 { font-size: 22px; margin-top: 36px; }
+}
+
+/* Pricing page: the landing's plan cards inside the page shell. */
+.spp-cadence-wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; margin: -12px 0 32px; }
+.spp-cadence { display: inline-flex; padding: 4px; border-radius: 999px; background: var(--neutral-100); }
+.spp-cadence button { height: 38px; padding: 0 20px; border-radius: 999px; font: 600 14.5px var(--sans); color: var(--neutral-700); }
+.spp-cadence button.selected { background: #fff; color: var(--site-ink); box-shadow: 0 1px 3px rgba(23, 22, 20, .12); }
+.spp-savings { font-size: 13.5px; color: var(--site-muted); }
+.spp-plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; max-width: 860px; margin: 0 auto; }
+.spp-block { margin: 88px auto 0; }
+.spp-narrow { max-width: 760px; }
+.spp-h2 { margin: 0; font: 700 32px/1.15 var(--sans); letter-spacing: -.03em; color: var(--site-ink); text-align: center; }
+.spp-sub { max-width: 46ch; margin: 10px auto 0; font-size: 15.5px; line-height: 1.55; color: var(--site-muted); text-align: center; }
+.spp-packs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; max-width: 860px; margin: 32px auto 0; }
+.spp-pack { padding: 24px; border-radius: 22px; background: var(--neutral-100); text-align: center; }
+.spp-pack h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--site-ink); }
+.spp-pack__credits { margin: 6px 0 0; font-size: 14.5px; color: var(--site-muted); }
+.spp-pack__price { margin: 14px 0 0; font: 700 32px/1 var(--sans); letter-spacing: -.03em; color: var(--site-ink); font-variant-numeric: tabular-nums; }
+.spp-narrow.sp-prose h2 { text-align: center; font-size: 32px; margin-bottom: 20px; }
+.spp-faq { display: grid; gap: 10px; margin-top: 28px; }
+.spp-faq__item { border-radius: 18px; background: var(--neutral-100); }
+.spp-faq__item summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 22px; font-size: 16px; font-weight: 600; color: var(--site-ink); cursor: pointer; list-style: none; }
+.spp-faq__item summary::-webkit-details-marker { display: none; }
+.spp-faq__item summary::after { content: "+"; flex: none; font-size: 22px; font-weight: 400; color: var(--site-muted); }
+.spp-faq__item[open] summary::after { content: "\2212"; }
+.spp-faq__item p { margin: 0; padding: 0 22px 20px; font-size: 15px; line-height: 1.6; color: var(--neutral-700); }
+
+@media (max-width: 760px) {
+  .spp-plans, .spp-packs { grid-template-columns: 1fr; }
+  .spp-block { margin-top: 64px; }
+  .spp-h2, .spp-narrow.sp-prose h2 { font-size: 26px; }
+}
+
+/* Hero buttons on pages that need them. */
+.sp-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 28px; }
+
+/* Developers page. */
+.dv-section { margin: 0 auto 96px; }
+.dv-h2 { margin: 0; font: 700 36px/1.12 var(--sans); letter-spacing: -.03em; color: var(--site-ink); }
+.dv-lede { margin: 14px 0 0; font-size: 17px; line-height: 1.55; color: var(--site-muted); }
+
+.dv-costs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 36px 0 0; padding: 0; list-style: none; }
+.dv-costs li { display: flex; flex-direction: column; gap: 6px; padding: 24px; border-radius: 22px; background: var(--neutral-100); }
+.dv-costs__icon { display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 10px; border-radius: 12px; background: #fff; color: var(--site-brand); }
+.dv-costs strong { font-size: 16.5px; color: var(--site-ink); }
+.dv-costs li > span:last-child { font-size: 14.5px; line-height: 1.5; color: var(--site-muted); }
+
+.dv-embed { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 56px; align-items: center; }
+.dv-points { display: flex; flex-direction: column; gap: 14px; margin: 26px 0 0; padding: 0; list-style: none; }
+.dv-points li { display: flex; gap: 12px; font-size: 15.5px; line-height: 1.5; color: var(--site-ink); }
+.dv-points .site-plan__check { background: var(--site-brand); color: #fff; }
+.dv-code { margin: 0; overflow: hidden; border-radius: 22px; background: var(--neutral-900); box-shadow: 0 30px 60px -30px rgba(23, 22, 20, .45); }
+.dv-code__bar { display: flex; align-items: center; gap: 7px; padding: 14px 18px; border-bottom: 1px solid rgba(255, 255, 255, .08); }
+.dv-code__bar i { width: 11px; height: 11px; border-radius: 50%; background: var(--neutral-700); }
+.dv-code__bar span { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; font-size: 13px; color: var(--neutral-400); }
+.dv-code pre { margin: 0; padding: 22px 24px 26px; white-space: pre-wrap; overflow-wrap: anywhere; font: 500 14px/1.75 ui-monospace, 'SF Mono', Menlo, monospace; color: #fff; }
+.dv-c-tag { color: var(--orange-400); }
+.dv-c-attr { color: var(--orange-200); }
+.dv-c-str { color: #d5d0c9; }
+
+.dv-board { display: grid; gap: 28px; margin-top: 36px; }
+.dv-board__head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.dv-board__head h3 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.02em; color: var(--site-ink); }
+.dv-board__head h3 span { margin-left: 6px; font-size: 15px; font-weight: 600; color: var(--site-muted); }
+.dv-board__head p { margin: 0; font-size: 14px; color: var(--site-muted); }
+.dv-caps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.dv-caps li { padding: 22px 24px; border-radius: 20px; background: #fff; box-shadow: inset 0 0 0 1px var(--site-line); }
+.dv-caps__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.dv-caps h3 { margin: 0; font-size: 16px; line-height: 1.35; font-weight: 700; color: var(--site-ink); }
+.dv-caps p { margin: 8px 0 0; font-size: 14.5px; line-height: 1.55; color: var(--neutral-600); }
+.dv-status { flex: none; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+.dv-status--shipping { background: #e6f4ea; color: #1d6b3a; }
+.dv-status--building { background: var(--orange-50); color: var(--site-accent-text); }
+.dv-status--not-promised { background: var(--neutral-100); color: var(--neutral-600); }
+
+.dv-faq { display: grid; gap: 10px; margin-top: 28px; }
+.dv-faq__item { border-radius: 18px; background: var(--neutral-100); }
+.dv-faq__item h3 { margin: 0; }
+.dv-faq__item button { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 22px; border: 0; background: none;
+  font: 600 16px/1.4 var(--sans); color: var(--site-ink); text-align: left; cursor: pointer; }
+.dv-faq__icon { flex: none; font-size: 22px; font-weight: 400; color: var(--site-muted); }
+.dv-faq__panel p { margin: 0; padding: 0 22px 20px; font-size: 15px; line-height: 1.6; color: var(--neutral-700); }
+
+
+@media (max-width: 900px) {
+  .dv-embed { grid-template-columns: 1fr; gap: 32px; }
+  .dv-costs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .dv-section { margin-bottom: 72px; }
+  .dv-costs, .dv-caps { grid-template-columns: 1fr; }
+  .dv-h2 { font-size: 28px; }
+  .dv-board__head { flex-direction: column; gap: 4px; }
+  .dv-code pre { font-size: 12.5px; }
+  .dv-cta { padding: 48px 22px; border-radius: 26px; }
+}
