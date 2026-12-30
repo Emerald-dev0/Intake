@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import {
-  applyPlanBuckets, BUCKET_PRIORITY, dailyPeriodKey, grantCredits, monthlyPeriodKey, periodKeyFor, usesLegacyMonthlyBucket,
+  applyPlanBuckets, BUCKET_PRIORITY, dailyPeriodKey, effectiveEntitlement, grantCredits, monthlyPeriodKey, periodKeyFor,
+  PROMOTION_PERIOD_KEY, PURCHASED_PERIOD_KEY, usesLegacyMonthlyBucket,
   type CreditBucket, type Entitlement, type PlanId, type SubscriptionStatus,
 } from './entitlements.ts';
 
@@ -59,6 +60,10 @@ export interface CreditStore {
   ensureGrants(entitlement: Entitlement, now: Date): Promise<void>;
   balances(entitlement: Entitlement, now: Date): Promise<Record<CreditBucket, number>>;
   consume(request: ChargeRequest): Promise<ConsumeResult>;
+  /** Idempotent by purchase id. Returns true only when this call inserted the grant. */
+  grantPurchasedCredits(input: { userId: string; purchaseId: string; credits: number; now: Date }): Promise<boolean>;
+  /** Idempotent by purchase id. Returns true only when this call inserted the reversal. */
+  revokePurchasedCredits(input: { userId: string; purchaseId: string; credits: number; now: Date }): Promise<boolean>;
   recordUsage(record: UsageRecord): Promise<void>;
   ledger(userId: string): Promise<{ entryType: LedgerEntryType; bucket: CreditBucket | null; credits: number; periodKey: string; operationKey: string | null; operationType: string | null }[]>;
   /** Never exposed over HTTP. */
@@ -91,7 +96,16 @@ export function allocate(cost: number, balances: Record<CreditBucket, number>): 
 }
 
 export function affordable(cost: number, balances: Record<CreditBucket, number>): boolean {
-  return (balances.daily ?? 0) + (balances.monthly ?? 0) + (balances.subscription ?? 0) + (balances.purchased ?? 0) + (balances.promotion ?? 0) >= cost;
+  return BUCKET_PRIORITY.reduce((sum, bucket) => sum + Math.max(0, balances[bucket] ?? 0), 0) >= cost;
+}
+
+export function purchasedGrantOperationKey(purchaseId: string): string {
+  return `credit_purchase_${purchaseId}`;
+}
+
+function requirePurchaseGrant(input: { purchaseId: string; credits: number }): void {
+  if (!/^[A-Za-z0-9_-]{1,48}$/.test(input.purchaseId)) throw new Error('Invalid purchase id');
+  if (!Number.isSafeInteger(input.credits) || input.credits < 1) throw new Error('Invalid purchased credit amount');
 }
 
 /** `FOR UPDATE` on the entitlement row serializes one user's consumers without locking the whole ledger. */
@@ -129,7 +143,8 @@ export function createPostgresCreditStore(pool: Pool): CreditStore {
     return Number(row.rows[0]?.total ?? 0);
   };
 
-  const ensureGrants = async (executor: PoolClient | Pool, entitlement: Entitlement, now: Date): Promise<void> => {
+  const ensureGrants = async (executor: PoolClient | Pool, storedEntitlement: Entitlement, now: Date): Promise<void> => {
+    const entitlement = effectiveEntitlement(storedEntitlement, now);
     await insertGrant(executor, entitlement.userId, 'daily', 'daily_grant', grantCredits(entitlement.plan, 'daily'), dailyPeriodKey(now), now);
     const subscriptionCredits = grantCredits(entitlement.plan, 'subscription');
     if (subscriptionCredits > 0) {
@@ -143,7 +158,8 @@ export function createPostgresCreditStore(pool: Pool): CreditStore {
     }
   };
 
-  const bucketBalances = async (executor: PoolClient | Pool, entitlement: Entitlement, now: Date): Promise<Record<CreditBucket, number>> => {
+  const bucketBalances = async (executor: PoolClient | Pool, storedEntitlement: Entitlement, now: Date): Promise<Record<CreditBucket, number>> => {
+    const entitlement = effectiveEntitlement(storedEntitlement, now);
     const buckets = emptyBuckets();
     for (const bucket of BUCKET_PRIORITY) buckets[bucket] = await sumBucket(executor, entitlement.userId, bucket, periodKeyFor(bucket, entitlement, now));
     return applyPlanBuckets(entitlement.plan, buckets);
@@ -181,7 +197,7 @@ export function createPostgresCreditStore(pool: Pool): CreditStore {
         await client.query('INSERT INTO user_entitlement (user_id, plan, subscription_status) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING', [request.userId, 'free', 'none']);
         // Per-user mutex: lock the entitlement row, not the ledger.
         await client.query('SELECT user_id FROM user_entitlement WHERE user_id = $1 FOR UPDATE', [request.userId]);
-        const entitlement = await loadEntitlement(client, request.userId);
+        const entitlement = effectiveEntitlement(await loadEntitlement(client, request.userId), request.now);
         await ensureGrants(client, entitlement, request.now);
 
         const existing = await client.query<{ bucket: CreditBucket; credits: number }>(
@@ -192,7 +208,7 @@ export function createPostgresCreditStore(pool: Pool): CreditStore {
           const breakdown = emptyBuckets();
           for (const row of existing.rows) breakdown[row.bucket] += Math.abs(Number(row.credits));
           await client.query('COMMIT');
-          return { status: 'already_charged', cost: breakdown.daily + breakdown.monthly, breakdown, balances, entitlement, replay: true };
+          return { status: 'already_charged', cost: BUCKET_PRIORITY.reduce((sum, bucket) => sum + breakdown[bucket], 0), breakdown, balances, entitlement, replay: true };
         }
         if (!affordable(cost, balances)) {
           await client.query('COMMIT');
@@ -209,6 +225,63 @@ export function createPostgresCreditStore(pool: Pool): CreditStore {
         const after = await bucketBalances(client, entitlement, request.now);
         await client.query('COMMIT');
         return { status: 'charged', cost, breakdown, balances: after, entitlement, replay: false };
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    async grantPurchasedCredits(input) {
+      requirePurchaseGrant(input);
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('INSERT INTO user_entitlement (user_id, plan, subscription_status) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING', [input.userId, 'free', 'none']);
+        // The entitlement row lock serializes this user's grants, so the check-then-insert
+        // below cannot double-grant one purchase even under concurrent redelivery.
+        await client.query('SELECT user_id FROM user_entitlement WHERE user_id = $1 FOR UPDATE', [input.userId]);
+        const existing = await client.query(
+          `SELECT id FROM credit_ledger WHERE user_id = $1 AND entry_type = 'credit_purchase' AND operation_key = $2`,
+          [input.userId, purchasedGrantOperationKey(input.purchaseId)]);
+        if (existing.rowCount) {
+          await client.query('COMMIT');
+          return false;
+        }
+        await client.query(
+          `INSERT INTO credit_ledger (user_id, entry_type, bucket, credits, period_key, operation_key, operation_type, note, created_at)
+           VALUES ($1, 'credit_purchase', 'purchased', $2, $3, $4, 'credit_purchase', 'credit pack purchase', $5)`,
+          [input.userId, input.credits, PURCHASED_PERIOD_KEY, purchasedGrantOperationKey(input.purchaseId), input.now]);
+        await client.query('COMMIT');
+        return true;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    async revokePurchasedCredits(input) {
+      requirePurchaseGrant(input);
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('INSERT INTO user_entitlement (user_id, plan, subscription_status) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING', [input.userId, 'free', 'none']);
+        await client.query('SELECT user_id FROM user_entitlement WHERE user_id = $1 FOR UPDATE', [input.userId]);
+        const operationKey = `credit_refund_${input.purchaseId}`;
+        const existing = await client.query(
+          `SELECT id FROM credit_ledger WHERE user_id = $1 AND entry_type = 'manual_adjustment' AND operation_key = $2`,
+          [input.userId, operationKey]);
+        if (existing.rowCount) {
+          await client.query('COMMIT');
+          return false;
+        }
+        await client.query(
+          `INSERT INTO credit_ledger (user_id, entry_type, bucket, credits, period_key, operation_key, note, created_at)
+           VALUES ($1, 'manual_adjustment', 'purchased', $2, $3, $4, 'credit pack refund', $5)`,
+          [input.userId, -input.credits, PURCHASED_PERIOD_KEY, operationKey, input.now]);
+        await client.query('COMMIT');
+        return true;
       } catch (error) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw error;
@@ -292,16 +365,19 @@ export function createMemoryCreditStore(): CreditStore {
   const total = (userId: string, bucket: CreditBucket, periodKey: string): number =>
     rows.reduce((sum, row) => (row.userId === userId && row.bucket === bucket && row.periodKey === periodKey ? sum + row.credits : sum), 0);
 
-  const balancesFor = (entitlement: Entitlement, now: Date): Record<CreditBucket, number> =>
-    applyPlanBuckets(entitlement.plan, {
+  const balancesFor = (storedEntitlement: Entitlement, now: Date): Record<CreditBucket, number> => {
+    const entitlement = effectiveEntitlement(storedEntitlement, now);
+    return applyPlanBuckets(entitlement.plan, {
       daily: total(entitlement.userId, 'daily', dailyPeriodKey(now)),
       monthly: total(entitlement.userId, 'monthly', monthlyPeriodKey(entitlement, now)),
       subscription: total(entitlement.userId, 'subscription', monthlyPeriodKey(entitlement, now)),
-      purchased: 0,
-      promotion: 0,
+      purchased: total(entitlement.userId, 'purchased', PURCHASED_PERIOD_KEY),
+      promotion: total(entitlement.userId, 'promotion', PROMOTION_PERIOD_KEY),
     });
+  };
 
-  const granted = (entitlement: Entitlement, now: Date): void => {
+  const granted = (storedEntitlement: Entitlement, now: Date): void => {
+    const entitlement = effectiveEntitlement(storedEntitlement, now);
     const dailyCredits = grantCredits(entitlement.plan, 'daily');
     if (dailyCredits > 0) {
       const periodKey = dailyPeriodKey(now);
@@ -358,14 +434,14 @@ export function createMemoryCreditStore(): CreditStore {
       if (!validOperationKey(request.operationKey)) throw new Error('Invalid operation key');
       return serialized(request.userId, () => {
         if (!entitlements.has(request.userId)) write(request.userId, { plan: 'free', subscriptionStatus: 'none', periodStart: null, periodEnd: null });
-        const entitlement = entitlementFor(request.userId);
+        const entitlement = effectiveEntitlement(entitlementFor(request.userId), request.now);
         granted(entitlement, request.now);
         const existing = rows.filter(row => row.userId === request.userId && row.entryType === 'ai_consumption' && row.operationKey === request.operationKey);
         const balances = balancesFor(entitlement, request.now);
         if (existing.length) {
           const breakdown = emptyBuckets();
           for (const row of existing) if (row.bucket) breakdown[row.bucket] += Math.abs(row.credits);
-          return { status: 'already_charged' as const, cost: breakdown.daily + breakdown.monthly, breakdown, balances, entitlement, replay: true as const };
+          return { status: 'already_charged' as const, cost: BUCKET_PRIORITY.reduce((sum, bucket) => sum + breakdown[bucket], 0), breakdown, balances, entitlement, replay: true as const };
         }
         if (!affordable(cost, balances)) {
           return { status: 'insufficient_credits' as const, cost, breakdown: emptyBuckets(), balances, entitlement, replay: false as const };
@@ -376,6 +452,24 @@ export function createMemoryCreditStore(): CreditStore {
           rows.push({ userId: request.userId, entryType: 'ai_consumption', bucket, credits: -breakdown[bucket], periodKey: periodKeyFor(bucket, entitlement, request.now), operationKey: request.operationKey, operationType: request.operationType });
         }
         return { status: 'charged' as const, cost, breakdown, balances: balancesFor(entitlement, request.now), entitlement, replay: false as const };
+      });
+    },
+    async grantPurchasedCredits(input) {
+      requirePurchaseGrant(input);
+      return serialized(input.userId, () => {
+        const operationKey = purchasedGrantOperationKey(input.purchaseId);
+        if (rows.some(row => row.userId === input.userId && row.entryType === 'credit_purchase' && row.operationKey === operationKey)) return false;
+        rows.push({ userId: input.userId, entryType: 'credit_purchase', bucket: 'purchased', credits: input.credits, periodKey: PURCHASED_PERIOD_KEY, operationKey, operationType: 'credit_purchase' });
+        return true;
+      });
+    },
+    async revokePurchasedCredits(input) {
+      requirePurchaseGrant(input);
+      return serialized(input.userId, () => {
+        const operationKey = `credit_refund_${input.purchaseId}`;
+        if (rows.some(row => row.userId === input.userId && row.entryType === 'manual_adjustment' && row.operationKey === operationKey)) return false;
+        rows.push({ userId: input.userId, entryType: 'manual_adjustment', bucket: 'purchased', credits: -input.credits, periodKey: PURCHASED_PERIOD_KEY, operationKey, operationType: null });
+        return true;
       });
     },
     async recordUsage(record) {

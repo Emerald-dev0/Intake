@@ -66,16 +66,16 @@ async function withWorld(options, fn) {
       },
     },
     picker: PICKER,
+    env: { BETTER_AUTH_URL: 'http://localhost:5173' },
   };
   const app = express();
-  app.use(express.json());
   app.use('/api/forms', createSheetsRouter(deps));
   const server = createServer(app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const send = (path, body) => fetch(`${base}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    headers: { 'content-type': 'application/json', accept: 'application/json', origin: 'http://localhost:5173' },
     body: JSON.stringify(body ?? {}),
   });
   try {

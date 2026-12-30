@@ -273,7 +273,9 @@ app.use('/api/forms', createFormEditRouter({
   operations: aiOperations,
 }));
 app.use('/api/credits', createCreditRouter({ credits: creditService, getSession }));
-app.use('/api/billing', createBillingRouter({
+// Billing reads JSON fields (plan, pack, immediate); parse them here, bounded, before the router.
+// The Bachs webhook below is a different path and keeps its raw body for signature checks.
+app.use('/api/billing', express.json({ limit: '16kb', strict: true }), createBillingRouter({
   billing: billingRuntime.service,
   store: billingRuntime.store,
   paymentProvider: billingRuntime.provider,
@@ -294,8 +296,9 @@ app.use('/api/account/email', createAccountEmailRouter({
   abuseLimiter,
   hashKey: serverConfig.authSecret,
 }));
-app.use('/api/forms', createFormsRouter({ engine: formsEngine, getSession, env: providerEnv, abuseLimiter, allowDirectCreation: false }));
-// Mounted after the forms router; its single-segment :id routes cannot swallow the two-segment path.
+// Insights and Sheets mount before the forms router, whose catch-all would otherwise swallow
+// their two-segment paths. The forms catch-all also passes those paths on, so order alone is
+// not the only guard.
 app.use('/api/forms', createInsightsRouter({
   getSession,
   getForm: (userId, id) => formsEngine.getForm(userId, id).then(outcome => (outcome.ok ? { ok: true as const, form: outcome.form } : { ok: false as const })),
@@ -315,7 +318,9 @@ app.use('/api/forms', createSheetsRouter({
   sheets: sheetsClient,
   picker: readPickerConfig(),
   abuseLimiter,
+  env: providerEnv,
 }));
+app.use('/api/forms', createFormsRouter({ engine: formsEngine, getSession, env: providerEnv, abuseLimiter, allowDirectCreation: false }));
 
 const sheetsWorker = createSheetsWorker({
   store: sheetsSyncStore,

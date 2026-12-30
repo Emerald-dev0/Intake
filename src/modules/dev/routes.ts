@@ -3,7 +3,7 @@
 import express, { Router, type Request, type Response } from 'express';
 import { createHash } from 'node:crypto';
 import { DevError, type DevService } from './service.ts';
-import type { DevFormDetail } from './contracts.ts';
+import { DevStoreConflictError, type DevFormDefinition } from './contracts.ts';
 import { DEV_FORM_ACTIONS, type DevFormAction, type DevStore } from './contracts.ts';
 import { summarizeResponses, type InsightQuestion } from '../forms/insights/summary.ts';
 import { MAX_ANSWERS_READ, type DevInsightModel } from './insights.ts';
@@ -15,8 +15,8 @@ import {
   type DevFormComposer,
 } from './compose.ts';
 import { emptyDefinition, slugify, validateDefinition } from './validation.ts';
-import { costForFormCreation } from '../credits/pricing.ts';
-import type { AiOperationRunner } from '../ai/operations.ts';
+import { costForFormCreation, MIN_CREATION_COST } from '../credits/pricing.ts';
+import { hashOperationRequest, OperationKeyConflictError, type AiOperationRunner } from '../ai/operations.ts';
 
 export interface DevRouterDeps {
   service: DevService;
@@ -51,7 +51,7 @@ const DEFINITION_LIMIT = '128kb';
 type ProposalOutcome =
   | { status: 'needs_clarification'; question: string }
   | { status: 'unsupported'; explanation: string }
-  | { status: 'ready'; form: DevFormDetail; reply: string; description: string };
+  | { status: 'ready'; title: string; definition: DevFormDefinition; reply: string; description: string };
 
 // An invalid date is ignored, not refused, so a slightly wrong filter still shows answers.
 function readDay(value: unknown): Date | undefined {
@@ -96,6 +96,24 @@ export function createDevRouter(deps: DevRouterDeps): Router {
       if (!taken.has(candidate)) return candidate;
     }
     return `${base.slice(0, 50)}-${Date.now().toString(36)}`;
+  };
+
+  // Concurrent retries of one proposal queue here, so the second finds the first form instead
+  // of calling the model again. The unique source operation key covers other processes.
+  const proposalLocks = new Map<string, Promise<void>>();
+  const withProposalLock = async <T>(lockKey: string, work: () => Promise<T>): Promise<T> => {
+    const previous = proposalLocks.get(lockKey) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const current = new Promise<void>(resolve => { release = resolve; });
+    const queued = previous.then(() => current);
+    proposalLocks.set(lockKey, queued);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (proposalLocks.get(lockKey) === queued) proposalLocks.delete(lockKey);
+    }
   };
 
   const handle = (error: unknown, res: Response): void => {
@@ -236,91 +254,125 @@ export function createDevRouter(deps: DevRouterDeps): Router {
       const project = (await deps.service.getProjectDetail(userId(res), req.params.projectId)).project;
 
       const key = deps.compose.runner.operationKey(req.body?.operationId);
+      const requestHash = hashOperationRequest({ projectId: project.id, request, clarification });
+      // The stored key binds this account, project, client key and request content together.
+      // Reusing the client key for anything else is a different proposal and is charged as one.
+      const boundKey = `dev_${hashOperationRequest({
+        userId: userId(res), projectId: project.id, operationKey: key, requestHash,
+      }).slice(0, 60)}`;
 
-      // A retried proposal returns the same form, not a copy.
-      const existing = (await deps.service.listForms(userId(res), project.id)).find(
-        form => form.sourceOperationKey === key,
-      );
-      if (existing) {
-        const detail = await deps.service.getFormDetail(userId(res), existing.id);
-        const written = detail.draftVersion?.definition.fields.length ?? 0;
-        res.status(200).json({
-          status: 'ready',
-          form: detail,
-          reply: '',
-          description: '',
-          cost: {
-            credits: costForFormCreation({ questionCount: written, conditionalCount: 0 }),
-            status: 'already_charged',
+      await withProposalLock(boundKey, async () => {
+        // A retried proposal returns the same form, not a copy, and burns no model call.
+        const existing = await deps.service.getFormBySourceOperationKey(userId(res), project.id, boundKey);
+        if (existing) {
+          const written = existing.draftVersion?.definition.fields.length ?? 0;
+          res.status(200).json({
+            status: 'ready',
+            form: existing,
+            reply: '',
+            description: '',
+            cost: {
+              credits: costForFormCreation({ questionCount: written, conditionalCount: 0 }),
+              status: 'already_charged',
+            },
+          });
+          return;
+        }
+
+        // The model runs and the actual cost is charged before anything is persisted, so a
+        // charge that fails leaves no form behind. A persist that fails after charging is
+        // recovered by the retry: same bound key, already charged, form written then.
+        const outcome = await deps.compose!.runner.run<ProposalOutcome>({
+          userId: userId(res),
+          operationType: 'form_create',
+          operationKey: key,
+          requestHash,
+          minimumCost: MIN_CREATION_COST,
+          execute: async () => {
+            const proposal = await deps.compose!.model.propose({
+              request,
+              ...(clarification ? { clarification } : {}),
+            });
+            if (proposal.status !== 'ready') return { kind: 'no_result' as const, value: proposal };
+
+            const fields = proposalToFields(proposal.fields);
+            const base = emptyDefinition();
+            const validated = validateDefinition(
+              { ...base, fields, submitLabel: 'Submit' },
+              { requireFields: true },
+            );
+            if (!validated.ok) {
+              throw new DevProposalError('model_invalid_output', 'Intake could not turn the model’s questions into a form. No credits were spent.');
+            }
+            return {
+              kind: 'usable' as const,
+              value: {
+                status: 'ready' as const, title: proposal.title, definition: validated.value,
+                reply: proposal.reply, description: proposal.description,
+              },
+              cost: costForFormCreation({ questionCount: fields.length, conditionalCount: 0 }),
+            };
           },
         });
-        return;
-      }
 
-      const outcome = await deps.compose.runner.run<ProposalOutcome>({
-        userId: userId(res),
-        operationType: 'form_create',
-        operationKey: key,
-        execute: async () => {
-          const proposal = await deps.compose!.model.propose({
-            request,
-            ...(clarification ? { clarification } : {}),
+        if (!outcome.ok) {
+          const code = (outcome.error as { code?: string } | null)?.code ?? 'model_unavailable';
+          res.status(code === 'insufficient_credits' ? 402 : code === 'operation_key_conflict' ? 409 : 502).json({
+            error: code,
+            message: code === 'insufficient_credits'
+              ? 'You do not have enough credits to write these questions right now.'
+              : outcome.error instanceof OperationKeyConflictError
+                ? outcome.error.message
+                : 'The questions could not be written. No credits were spent.',
           });
-          if (proposal.status !== 'ready') return { kind: 'no_result' as const, value: proposal };
+          return;
+        }
 
-          const fields = proposalToFields(proposal.fields);
-          const base = emptyDefinition();
-          const validated = validateDefinition(
-            { ...base, fields, submitLabel: 'Submit' },
-            { requireFields: true },
-          );
-          if (!validated.ok) {
-            throw new DevProposalError('model_invalid_output', 'Intake could not turn the model’s questions into a form. No credits were spent.');
+        const value = outcome.value;
+        if (value.status !== 'ready') {
+          res.status(200).json({
+            status: value.status,
+            ...(value.status === 'needs_clarification' ? { question: value.question } : { explanation: value.explanation }),
+            cost: { credits: outcome.charge.cost, status: outcome.charge.status },
+          });
+          return;
+        }
+
+        let detail = null;
+        let createdHere = true;
+        for (let attempt = 0; attempt < 8 && !detail; attempt += 1) {
+          const slug = await freeSlug(userId(res), project.id, value.title);
+          try {
+            detail = await deps.service.createForm(userId(res), project.id, {
+              name: value.title,
+              slug,
+              sourceOperationKey: boundKey,
+              definition: value.definition,
+            });
+          } catch (error) {
+            if (error instanceof DevStoreConflictError && error.code === 'source_operation_key_conflict') {
+              // Another process won the same proposal. Return its form, never a second one.
+              detail = await deps.service.getFormBySourceOperationKey(userId(res), project.id, boundKey);
+              createdHere = false;
+              if (!detail) throw error;
+            } else if (error instanceof DevError && error.code === 'slug_taken') {
+              continue;
+            } else {
+              throw error;
+            }
           }
+        }
+        if (!detail) {
+          throw new DevError(409, 'slug_taken', 'That project already has a form with this address.');
+        }
 
-          const slug = await freeSlug(userId(res), project.id, proposal.title);
-          const created = await deps.service.createForm(userId(res), project.id, {
-            name: proposal.title,
-            slug,
-            sourceOperationKey: key,
-          });
-          await deps.service.saveDefinition(userId(res), created.form.id, validated.value);
-          const detail = await deps.service.getFormDetail(userId(res), created.form.id);
-          return {
-            kind: 'usable' as const,
-            value: { status: 'ready' as const, form: detail, reply: proposal.reply, description: proposal.description },
-            cost: costForFormCreation({ questionCount: fields.length, conditionalCount: 0 }),
-          };
-        },
-      });
-
-      if (!outcome.ok) {
-        const code = (outcome.error as { code?: string } | null)?.code ?? 'model_unavailable';
-        res.status(code === 'insufficient_credits' ? 402 : 502).json({
-          error: code,
-          message: code === 'insufficient_credits'
-            ? 'You do not have enough credits to write these questions right now.'
-            : 'The questions could not be written. No credits were spent.',
-        });
-        return;
-      }
-
-      const value = outcome.value;
-      if (value.status !== 'ready') {
-        res.status(200).json({
-          status: value.status,
-          ...(value.status === 'needs_clarification' ? { question: value.question } : { explanation: value.explanation }),
+        res.status(createdHere ? 201 : 200).json({
+          status: 'ready',
+          form: detail,
+          reply: createdHere ? value.reply : '',
+          description: createdHere ? value.description : '',
           cost: { credits: outcome.charge.cost, status: outcome.charge.status },
         });
-        return;
-      }
-
-      res.status(201).json({
-        status: 'ready',
-        form: value.form,
-        reply: value.reply,
-        description: value.description,
-        cost: { credits: outcome.charge.cost, status: outcome.charge.status },
       });
     } catch (error) {
       handle(error, res);
@@ -398,6 +450,8 @@ export function createDevRouter(deps: DevRouterDeps): Router {
         userId: userId(res),
         operationType: 'dev_insights',
         operationKey: key,
+        requestHash: hashOperationRequest({ formId: detail.form.id, total: page.total, latest, statistics }),
+        minimumCost: deps.insights.cost,
         execute: async () => {
           const result = await deps.insights!.model.summarize({
             questions: questions.map(question => ({ id: question.id, title: question.title, kind: question.kind })),
@@ -410,11 +464,13 @@ export function createDevRouter(deps: DevRouterDeps): Router {
 
       if (!outcome.ok) {
         const code = (outcome.error as { code?: string } | null)?.code ?? 'model_unavailable';
-        res.status(code === 'insufficient_credits' ? 402 : 502).json({
+        res.status(code === 'insufficient_credits' ? 402 : code === 'operation_key_conflict' ? 409 : 502).json({
           error: code,
           message: code === 'insufficient_credits'
             ? 'You do not have enough credits for a summary right now.'
-            : 'The summary could not be produced. No credits were spent.',
+            : outcome.error instanceof OperationKeyConflictError
+              ? outcome.error.message
+              : 'The summary could not be produced. No credits were spent.',
         });
         return;
       }

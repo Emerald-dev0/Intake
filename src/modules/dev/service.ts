@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DevStoreConflictError,
   type DevForm,
   type DevFormAction,
   type DevFormDefinition,
@@ -140,10 +141,19 @@ export class DevService {
     return this.store.listForms(project.id);
   }
 
+  /** The form an earlier proposal already made, only inside its own project and account. */
+  async getFormBySourceOperationKey(userId: string, projectId: string, sourceOperationKey: string): Promise<DevFormDetail | null> {
+    const form = await this.store.getFormBySourceOperationKey(sourceOperationKey);
+    if (!form || form.projectId !== projectId) return null;
+    const project = await this.store.getProject(userId, projectId);
+    if (!project) return null;
+    return this.getFormDetail(userId, form.id);
+  }
+
   async createForm(
     userId: string,
     projectId: string,
-    input: { name?: unknown; slug?: unknown; sourceOperationKey?: string | null },
+    input: { name?: unknown; slug?: unknown; sourceOperationKey?: string | null; definition?: DevFormDefinition },
   ): Promise<DevFormDetail> {
     const project = await this.store.getProject(userId, projectId);
     if (!project) throw notFound('project');
@@ -171,18 +181,28 @@ export class DevService {
       createdAt: timestamp,
       updatedAt: timestamp,
     };
-    const created = await this.store.createForm(form);
-
     const version: DevFormVersion = {
       id: this.id(),
-      formId: created.id,
+      formId: form.id,
       version: 1,
-      definition: emptyDefinition(),
+      definition: input.definition ?? emptyDefinition(),
       state: 'draft',
       createdAt: timestamp,
       publishedAt: null,
     };
-    await this.store.createVersion(version);
+    let created: DevForm;
+    try {
+      created = await this.store.createFormWithVersion(form, version);
+    } catch (error) {
+      // A slug taken between the check above and the insert is the same refusal. A source
+      // operation key conflict is left typed so the proposal route can return the first form.
+      if (error instanceof DevStoreConflictError && error.code === 'slug_conflict') {
+        throw new DevError(409, 'slug_taken', 'That project already has a form with this address.', [
+          { path: 'slug', message: 'Pick another address.' },
+        ]);
+      }
+      throw error;
+    }
     return this.getFormDetail(userId, created.id);
   }
 

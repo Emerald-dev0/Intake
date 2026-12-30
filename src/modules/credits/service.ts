@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
-  isProActive, toPublicBalance, type AiOperationType, type CreditBalance, type Entitlement, type PlanId, type SubscriptionStatus,
+  effectiveEntitlement, isProActive, toPublicBalance,
+  type AiOperationType, type CreditBalance, type Entitlement, type PlanId, type SubscriptionStatus,
 } from './entitlements.ts';
-import type { ChargeRequest, ConsumeResult, CreditStore, UsageRecord } from './ledger.ts';
+import { affordable, type ChargeRequest, type ConsumeResult, type ConsumptionBreakdown, type CreditStore, type UsageRecord } from './ledger.ts';
 
 /** The only place that charges a user. Never trusts a client-supplied user id, plan, balance, price or operation type. */
 
@@ -18,7 +19,7 @@ export class CreditError extends Error {
 export interface ChargeOutcome {
   status: ConsumeResult['status'];
   cost: number;
-  breakdown: { daily: number; monthly: number };
+  breakdown: ConsumptionBreakdown;
   balance: CreditBalance;
 }
 
@@ -30,6 +31,9 @@ export interface CreditService {
   charge(input: { userId: string; operationType: AiOperationType; operationKey: string; cost: number; now?: Date }): Promise<ChargeOutcome>;
   recordUsage(record: UsageRecord): Promise<void>;
   setPlan(userId: string, input: { plan: PlanId; subscriptionStatus: SubscriptionStatus; periodStart?: Date | null; periodEnd?: Date | null }): Promise<Entitlement>;
+  /** Idempotent by purchase id; purchased credits never expire. */
+  grantPurchasedCredits(input: { userId: string; purchaseId: string; credits: number; now?: Date }): Promise<boolean>;
+  revokePurchasedCredits(input: { userId: string; purchaseId: string; credits: number; now?: Date }): Promise<boolean>;
 }
 
 export interface CreditServiceOptions {
@@ -68,14 +72,15 @@ export function createCreditService(options: CreditServiceOptions): CreditServic
       return toPublicBalance(entitlement, buckets, at);
     },
     async entitlement(userId) {
-      return settled(() => options.store.ensureEntitlement(userId));
+      const entitlement = await settled(() => options.store.ensureEntitlement(userId));
+      return effectiveEntitlement(entitlement, now());
     },
     async assertCanAfford(userId, minimumCost = 1, at = now()) {
       const entitlement = await settled(() => options.store.ensureEntitlement(userId));
       await settled(() => options.store.ensureGrants(entitlement, at));
       const buckets = await settled(() => options.store.balances(entitlement, at));
-      // Includes the Pro subscription reserve, as the browser's monthly total does.
-      if ((buckets.daily ?? 0) + (buckets.monthly ?? 0) + (buckets.subscription ?? 0) < minimumCost) throw new CreditError('insufficient_credits', INSUFFICIENT);
+      // Every spendable bucket counts, purchased credits included.
+      if (!affordable(minimumCost, buckets)) throw new CreditError('insufficient_credits', INSUFFICIENT);
     },
     async charge(input) {
       if (!Number.isSafeInteger(input.cost) || input.cost < 1) throw new Error('Invalid credit cost');
@@ -105,6 +110,12 @@ export function createCreditService(options: CreditServiceOptions): CreditServic
         // Must not fail a request that already succeeded.
         report('AI usage recording failed', error);
       }
+    },
+    async grantPurchasedCredits(input) {
+      return settled(() => options.store.grantPurchasedCredits({ ...input, now: input.now ?? now() }));
+    },
+    async revokePurchasedCredits(input) {
+      return settled(() => options.store.revokePurchasedCredits({ ...input, now: input.now ?? now() }));
     },
     async setPlan(userId, input) {
       return settled(() => options.store.setPlan(userId, {

@@ -1,7 +1,9 @@
 import type { Pool } from 'pg';
-import type {
-  DevForm, DevFormDefinition, DevFormVersion, DevNotifyPreference, DevProject, DevStore, DevSubmission,
-  DevSubmissionPage, DevSubmissionQuery, DevUsageDay, DevUsageDelta,
+import {
+  DevStoreConflictError,
+  type DevForm, type DevFormDefinition, type DevFormVersion, type DevNotifyPreference, type DevProject,
+  type DevStore, type DevSubmission, type DevSubmissionPage, type DevSubmissionQuery, type DevUsageDay,
+  type DevUsageDelta,
 } from './contracts.ts';
 
 type Queryable = Pick<Pool, 'query'>;
@@ -108,6 +110,17 @@ function mapVersion(row: DbRow): DevFormVersion {
 // Migration 039 adds this column and operators run migrations by hand, so the store checks
 // for the column instead of failing when it is missing.
 const SOURCE_COLUMN_CHECK_MS = 60_000;
+
+// A unique violation names its index or constraint; only the two form rules are translated,
+// anything else stays a storage error for the caller to mask.
+function translateFormConflict(error: unknown): unknown {
+  const failure = error as { code?: unknown; constraint?: unknown } | null;
+  if (failure?.code !== '23505') return error;
+  const constraint = typeof failure.constraint === 'string' ? failure.constraint : '';
+  if (constraint.includes('source_operation')) return new DevStoreConflictError('source_operation_key_conflict');
+  if (constraint.includes('slug')) return new DevStoreConflictError('slug_conflict');
+  return error;
+}
 
 export function createPostgresDevStore(pool: Queryable): DevStore {
   // Cached for a minute to spare the catalog, and so a migration applied while running is picked up.
@@ -228,22 +241,68 @@ export function createPostgresDevStore(pool: Queryable): DevStore {
       return row ? mapForm(row) : null;
     },
 
+    async getFormBySourceOperationKey(sourceOperationKey: string) {
+      if (!await hasSourceOperationKey()) return null;
+      const result = await pool.query(
+        `SELECT id, project_id, name, slug, status, source_operation_key, created_at, updated_at
+           FROM dev_form WHERE source_operation_key = $1 LIMIT 1`,
+        [sourceOperationKey],
+      );
+      const row = (result.rows as DbRow[])[0];
+      return row ? mapForm(row) : null;
+    },
+
     async createForm(form: DevForm) {
       const source = await hasSourceOperationKey();
-      const result = source
-        ? await pool.query(
-          `INSERT INTO dev_form (id, project_id, name, slug, status, source_operation_key, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-           RETURNING id, project_id, name, slug, status, source_operation_key, created_at, updated_at`,
-          [form.id, form.projectId, form.name, form.slug, form.status, form.sourceOperationKey ?? null, form.createdAt, form.updatedAt],
-        )
-        : await pool.query(
-          `INSERT INTO dev_form (id, project_id, name, slug, status, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           RETURNING id, project_id, name, slug, status, created_at, updated_at`,
-          [form.id, form.projectId, form.name, form.slug, form.status, form.createdAt, form.updatedAt],
+      try {
+        const result = source
+          ? await pool.query(
+            `INSERT INTO dev_form (id, project_id, name, slug, status, source_operation_key, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id, project_id, name, slug, status, source_operation_key, created_at, updated_at`,
+            [form.id, form.projectId, form.name, form.slug, form.status, form.sourceOperationKey ?? null, form.createdAt, form.updatedAt],
+          )
+          : await pool.query(
+            `INSERT INTO dev_form (id, project_id, name, slug, status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING id, project_id, name, slug, status, created_at, updated_at`,
+            [form.id, form.projectId, form.name, form.slug, form.status, form.createdAt, form.updatedAt],
+          );
+        return mapForm((result.rows as DbRow[])[0]);
+      } catch (error) {
+        throw translateFormConflict(error);
+      }
+    },
+
+    async createFormWithVersion(form: DevForm, version: DevFormVersion) {
+      const source = await hasSourceOperationKey();
+      const formColumns = source
+        ? 'id, project_id, name, slug, status, source_operation_key, created_at, updated_at'
+        : 'id, project_id, name, slug, status, created_at, updated_at';
+      const formValues = source
+        ? [form.id, form.projectId, form.name, form.slug, form.status, form.sourceOperationKey ?? null, form.createdAt, form.updatedAt]
+        : [form.id, form.projectId, form.name, form.slug, form.status, form.createdAt, form.updatedAt];
+      const at = formValues.length;
+      try {
+        // One statement, so the form and its first version land together or not at all. The
+        // unique source operation key (migration 052) is what stops concurrent retries here.
+        const result = await pool.query(
+          `WITH created_form AS (
+             INSERT INTO dev_form (${formColumns})
+             VALUES (${formValues.map((_, index) => `$${index + 1}`).join(', ')})
+             RETURNING ${formColumns}
+           ), created_version AS (
+             INSERT INTO dev_form_version (id, form_id, version, definition, state, created_at, published_at)
+             SELECT $${at + 1}, id, $${at + 2}, $${at + 3}::jsonb, $${at + 4}, $${at + 5}, $${at + 6} FROM created_form
+             RETURNING id
+           )
+           SELECT ${formColumns} FROM created_form`,
+          [...formValues, version.id, version.version, JSON.stringify(version.definition), version.state, version.createdAt, version.publishedAt],
         );
-      return mapForm((result.rows as DbRow[])[0]);
+        return mapForm((result.rows as DbRow[])[0]);
+      } catch (error) {
+        throw translateFormConflict(error);
+      }
     },
 
     async updateForm(formId: string, patch: Partial<DevForm>) {

@@ -55,7 +55,7 @@ test('the snapshot advertises only what Typeform can do safely', () => {
 
 test('a compiled payload echoes everything the plan did not name', () => {
   const live = resource();
-  const { payload, expected } = compileTypeformEdit(live, {
+  const { payload } = compileTypeformEdit(live, {
     formId: 'JiLEvIgv', summary: 'Rename the form and make dietary needs required',
     operations: [
       { type: 'update_title', title: 'Workshop sign-up 2027' },
@@ -80,7 +80,7 @@ test('a compiled payload echoes everything the plan did not name', () => {
   assert.deepEqual(payload.thankyou_screens, live.thankYouScreens);
   assert.deepEqual(payload.theme, { href: 'https://api.typeform.com/themes/theme-1' });
   for (const key of ['id', '_links', 'workspace', 'created_at']) assert.equal(key in payload, false, `${key}: provider identity and metadata stay out of the body`);
-  assert.deepEqual([expected.title, expected.items[1].required], ['Workshop sign-up 2027', true]);
+  assert.deepEqual([payload.title, payload.fields[1].validations.required], ['Workshop sign-up 2027', true]);
 });
 
 test('a description goes to the welcome screen it came from, and reordering moves fields, not ids', () => {
@@ -103,19 +103,21 @@ test('unsafe operations are refused by name, before anything is built', () => {
   ]) assert.match(refuseUnsafeTypeformOperation(form, plan(operation)), reason, operation.type);
 });
 
-test('verification separates a lost field from a value that did not change', () => {
+test('verification separates a lost field from a value that did not change', async () => {
   const before = resource();
   const plan = { formId: 'JiLEvIgv', summary: 'Rename the form', operations: [{ type: 'update_title', title: 'Workshop sign-up 2027' }] };
-  const { expected } = compileTypeformEdit(before, plan);
+  const { validateFormEditPlan } = await import('../src/modules/forms/edit-validation.ts');
+  const validation = validateFormEditPlan(typeformEditSnapshot(before), { summary: plan.summary, operations: plan.operations });
+  assert.equal(validation.ok, true);
 
   const good = { ...before, title: 'Workshop sign-up 2027', updatedAt: '2026-01-03T00:00:00Z' };
-  assert.deepEqual(verifyTypeformEdit(before, good, expected, plan), { ok: true });
+  assert.deepEqual(verifyTypeformEdit(before, good, validation.expected), { ok: true });
 
   const lost = { ...good, fields: before.fields.slice(0, 2) };
-  assert.equal(verifyTypeformEdit(before, lost, expected, plan).reason, 'missing_fields');
+  assert.equal(verifyTypeformEdit(before, lost, validation.expected).reason, 'missing_fields');
 
   const unchanged = { ...before, updatedAt: '2026-01-03T00:00:00Z' };
-  assert.equal(verifyTypeformEdit(before, unchanged, expected, plan).reason, 'value_mismatch');
+  assert.equal(verifyTypeformEdit(before, unchanged, validation.expected).reason, 'value_mismatch');
 });
 
 test('the snapshot comparison notices a change made elsewhere', () => {
@@ -140,7 +142,7 @@ function harness(options = {}) {
       calls.push(payload);
       const next = {
         ...live, title: payload.title ?? live.title, fields: payload.fields ?? live.fields, settings: payload.settings ?? live.settings,
-        logic: payload.logic ?? [], welcomeScreens: payload.welcome_screens ?? [], thankYouScreens: payload.thankyou_screens ?? [],
+        logic: payload.logic ?? [], welcomeScreens: payload.welcomeScreens ?? [], thankYouScreens: payload.thankYouScreens ?? [],
         updatedAt: '2026-01-03T00:00:00Z',
       };
       return structuredClone(options.after ? options.after(next) : next);
@@ -229,4 +231,81 @@ test('a Typeform record can be inspected, proposed and applied through the edit 
   assert.equal(calls.length, 1, 'exactly one write');
   assert.equal(calls[0].fields[1].validations.required, true);
   assert.equal(metadata?.title, 'Workshop sign-up', 'the Intake record is refreshed from the verified form');
+});
+
+test('structural operations rebuild the index, so a later update edits the named question', () => {
+  const plan = operations => ({ formId: 'JiLEvIgv', summary: 'Edit', operations });
+  const titles = payload => payload.fields.map(field => field.title);
+
+  // Add at the front shifts every existing field; the update must still land on diet.
+  const added = compileTypeformEdit(resource(), plan([
+    { type: 'add_question', position: 0, question: { title: 'Email address', type: 'short_text', required: true } },
+    { type: 'update_question', questionId: 'diet', changes: { title: 'Dietary requirements' } },
+    { type: 'update_question', questionId: 'slot', changes: { options: ['Morning', 'Evening'] } },
+  ])).payload;
+  assert.deepEqual(titles(added), ['Email address', 'Full name', 'Dietary requirements', 'Which session?']);
+  assert.deepEqual(added.fields[3].properties.choices, [{ label: 'Morning' }, { label: 'Evening' }]);
+  assert.equal(added.fields[2].id, 'f2', 'the renamed field is diet itself, not its neighbour');
+
+  // Move, then update the questions the move displaced.
+  const moved = compileTypeformEdit(resource(), plan([
+    { type: 'move_question', questionId: 'slot', position: 0 },
+    { type: 'update_question', questionId: 'name', changes: { title: 'Your full name' } },
+    { type: 'update_question', questionId: 'diet', changes: { required: true } },
+  ])).payload;
+  assert.deepEqual(moved.fields.map(field => field.id), ['f3', 'f1', 'f2']);
+  assert.deepEqual(titles(moved), ['Which session?', 'Your full name', 'Dietary needs']);
+  assert.equal(moved.fields[2].validations.required, true);
+  assert.equal(moved.fields[1].validations.required, true, 'name was already required and stays so');
+});
+
+test('move position is the final index, matching the validator', () => {
+  const plan = operations => ({ formId: 'JiLEvIgv', summary: 'Edit', operations });
+  const ids = operations => compileTypeformEdit(resource(), plan(operations)).payload.fields.map(field => field.id);
+  assert.deepEqual(ids([{ type: 'move_question', questionId: 'name', position: 2 }]), ['f2', 'f3', 'f1'],
+    'moving down lands at the named final position, not one short');
+  assert.deepEqual(ids([{ type: 'move_question', questionId: 'name', position: 1 }]), ['f2', 'f1', 'f3']);
+  assert.deepEqual(ids([{ type: 'move_question', questionId: 'slot', position: 1 }]), ['f1', 'f3', 'f2']);
+  // Add then move an existing question past the new one, then update it.
+  const payload = compileTypeformEdit(resource(), plan([
+    { type: 'add_question', position: 0, question: { title: 'Email address', type: 'short_text', required: true } },
+    { type: 'move_question', questionId: 'name', position: 3 },
+    { type: 'update_question', questionId: 'name', changes: { title: 'Your full name' } },
+  ])).payload;
+  assert.deepEqual(payload.fields.map(field => field.title),
+    ['Email address', 'Dietary needs', 'Which session?', 'Your full name']);
+});
+
+test('verification compares against validator state, so a wrong-order or wrong-question result fails', async () => {
+  const { validateFormEditPlan } = await import('../src/modules/forms/edit-validation.ts');
+  const before = resource();
+  const plan = { formId: 'JiLEvIgv', summary: 'Edit', operations: [
+    { type: 'move_question', questionId: 'name', position: 2 },
+    { type: 'update_question', questionId: 'diet', changes: { title: 'Dietary requirements' } },
+    { type: 'update_description', description: 'Two minutes, three questions.' },
+  ] };
+  const validation = validateFormEditPlan(typeformEditSnapshot(before), { summary: plan.summary, operations: plan.operations });
+  assert.equal(validation.ok, true);
+
+  const { payload } = compileTypeformEdit(before, plan);
+  const applied = { ...before, title: payload.title, fields: payload.fields,
+    welcomeScreens: payload.welcome_screens, updatedAt: '2026-01-03T00:00:00Z' };
+  assert.deepEqual(verifyTypeformEdit(before, applied, validation.expected), { ok: true },
+    'the compiled payload, applied faithfully, matches the validator state');
+
+  // The old compiler order (move lands one short) must not verify, even though it is
+  // exactly what that compiler produced.
+  const wrongOrder = { ...applied, fields: [applied.fields[0], applied.fields[2], applied.fields[1]] };
+  assert.equal(verifyTypeformEdit(before, wrongOrder, validation.expected).ok, false, 'wrong order fails');
+
+  const wrongQuestion = structuredClone(applied);
+  wrongQuestion.fields.find(field => field.ref === 'diet').title = 'Dietary needs';
+  wrongQuestion.fields.find(field => field.ref === 'slot').title = 'Dietary requirements';
+  assert.equal(verifyTypeformEdit(before, wrongQuestion, validation.expected).reason, 'value_mismatch',
+    'renaming the neighbour instead of the named question fails');
+
+  const staleDescription = structuredClone(applied);
+  staleDescription.welcomeScreens[0].properties.description = 'Sign up for the workshop.';
+  assert.equal(verifyTypeformEdit(before, staleDescription, validation.expected).reason, 'value_mismatch',
+    'a description that did not change fails');
 });

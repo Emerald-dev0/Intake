@@ -3,6 +3,7 @@ import type { QuestionType } from '../../specification.ts';
 import { safeFormUrl } from '../../../../shared/forms.ts';
 import { editLimitText } from '../../../../shared/edit-limits.ts';
 import type { TypeformField, TypeformFormResource, TypeformFieldType, TypeformLogic, TypeformSettings, TypeformWelcomeScreen, TypeformThankYouScreen } from './client.ts';
+import { validateFormEditPlan, type ExpectedFormState } from '../../edit-validation.ts';
 
 // Typeform has no per-question API and PATCH only reaches form-level properties, so an edit is a
 // full PUT. A PUT deletes every omitted field with its answers and resets an omitted theme, so the
@@ -25,9 +26,10 @@ const CREATABLE: Record<Exclude<QuestionType, 'email'>, TypeformFieldType> = {
 };
 
 export interface TypeformEditCompilation {
-  // Never contains ids, links, timestamps or workspaces.
+  // Never contains ids, links, timestamps or workspaces. The expected end state is the
+  // validator's, never a snapshot of this payload: verifying against our own output would
+  // report success for a payload that edited the wrong question.
   payload: TypeformEditPayload;
-  expected: FormEditSnapshot;
 }
 
 export interface TypeformEditPayload {
@@ -165,10 +167,18 @@ export function refuseUnsafeTypeformOperation(resource: TypeformFormResource, pl
 export function compileTypeformEdit(resource: TypeformFormResource, plan: FormEditPlan): TypeformEditCompilation {
   const refusal = refuseUnsafeTypeformOperation(resource, plan);
   if (refusal) throw new Error(refusal);
+  const validation = validateFormEditPlan(typeformEditSnapshot(resource), { summary: plan.summary, operations: plan.operations });
+  if (!validation.ok) throw new Error(validation.issues[0]?.message ?? 'This proposal does not pass validation. Nothing was changed.');
 
   const fields: TypeformField[] = clone(resource.fields ?? []);
   const indexById = new Map<string, number>();
-  fields.forEach((field, index) => indexById.set(itemIdOf(field, index), index));
+  // Add and move shift every field after them. The index is rebuilt after each structural
+  // operation, or a later update lands on whichever question now sits at the old index.
+  const rebuildIndex = () => {
+    indexById.clear();
+    fields.forEach((field, index) => indexById.set(itemIdOf(field, index), index));
+  };
+  rebuildIndex();
 
   let title = resource.title ?? '';
   let description = welcomeDescription(resource);
@@ -187,15 +197,17 @@ export function compileTypeformEdit(resource: TypeformFormResource, plan: FormEd
       const position = operation.position ?? fields.length;
       if (position < 0 || position > fields.length) throw new Error('That position does not exist on the current form.');
       fields.splice(position, 0, field);
+      rebuildIndex();
       continue;
     }
     if (operation.type === 'move_question') {
       const from = indexById.get(operation.questionId);
       if (from === undefined) throw new Error('That question no longer exists on the form.');
       const [moved] = fields.splice(from, 1);
-      const to = operation.position > from ? operation.position - 1 : operation.position;
-      if (to < 0 || to > fields.length) throw new Error('That position does not exist on the current form.');
-      fields.splice(to, 0, moved);
+      // Position is the final index after removal, the same meaning the validator gives it.
+      if (operation.position < 0 || operation.position > fields.length) throw new Error('That position does not exist on the current form.');
+      fields.splice(operation.position, 0, moved);
+      rebuildIndex();
       continue;
     }
     if (operation.type !== 'update_question') throw new Error('That change is not supported on Typeform.');
@@ -241,10 +253,11 @@ export function compileTypeformEdit(resource: TypeformFormResource, plan: FormEd
     logic: clone(resource.logic ?? []),
   };
 
-  return {
-    payload,
-    expected: typeformEditSnapshot({ ...resource, title, welcomeScreens, fields, updatedAt: resource.updatedAt }),
-  };
+  // Refuse to send a payload that does not already match the validated end state, so a
+  // compiler mistake is caught before the PUT, not reported as success after it.
+  const verdict = verifyTypeformEdit(resource, { ...resource, title, welcomeScreens, fields }, validation.expected);
+  if (!verdict.ok) throw new Error('This proposal could not be built exactly as validated. Nothing was changed.');
+  return { payload };
 }
 
 function newField(question: NewEditQuestion): TypeformField {
@@ -277,34 +290,49 @@ export type TypeformVerification =
   | { ok: false; reason: 'value_mismatch'; detail: string };
 
 // A vanished field (Typeform deleted data) is reported apart from an unchanged value, because
-// the caller blocks on it.
-export function verifyTypeformEdit(before: TypeformFormResource, after: TypeformFormResource, expected: FormEditSnapshot, plan: FormEditPlan): TypeformVerification {
+// the caller blocks on it. The comparison is positional against the validator's expected
+// state: every question must be the one the proposal named, in the proposed order, with the
+// proposed values. Comparing against a snapshot of our own payload would pass a payload
+// that edited the wrong question.
+export function verifyTypeformEdit(before: TypeformFormResource, after: TypeformFormResource, expected: ExpectedFormState): TypeformVerification {
   const kept = survivingIds(before);
   const afterIds = survivingIds(after);
   for (const id of kept) {
-    if (!afterIds.includes(id)) return { ok: false, reason: 'missing_fields', detail: `The question “${id}” is missing after the update.` };
-  }
-  const removed = (plan.operations.filter(operation => operation.type === 'add_question').length);
-  if (afterIds.length !== kept.length + removed) {
-    return { ok: false, reason: 'changed_fields', detail: `Typeform returned ${afterIds.length} questions; the proposal expected ${kept.length + removed}.` };
+    if (!afterIds.includes(id)) return { ok: false, reason: 'missing_fields', detail: 'A question that was on the form is missing after the update.' };
   }
   const actual = typeformEditSnapshot(after);
-  if (actual.title !== expected.title) return { ok: false, reason: 'value_mismatch', detail: 'The form title did not change.' };
-  for (const operation of plan.operations) {
-    if (!('questionId' in operation)) continue;
-    const want = expected.items.find(item => item.questionId === operation.questionId);
-    const got = actual.items.find(item => item.questionId === operation.questionId);
-    if (!want || !got) return { ok: false, reason: 'missing_fields', detail: `The question “${operation.questionId}” is missing after the update.` };
-    if (want.title !== got.title) return { ok: false, reason: 'value_mismatch', detail: `The title of “${operation.questionId}” did not change.` };
-    if (want.required !== got.required) return { ok: false, reason: 'value_mismatch', detail: `The required setting of “${operation.questionId}” did not change.` };
-    if (JSON.stringify(want.options ?? []) !== JSON.stringify(got.options ?? [])) return { ok: false, reason: 'value_mismatch', detail: `The options of “${operation.questionId}” did not change.` };
-    if ((want.description ?? '') !== (got.description ?? '')) return { ok: false, reason: 'value_mismatch', detail: `The description of “${operation.questionId}” did not change.` };
+  if (actual.items.length !== expected.items.length) {
+    return { ok: false, reason: 'changed_fields', detail: `Typeform returned ${actual.items.length} questions; the proposal expected ${expected.items.length}.` };
   }
-  // Order is checked for moves only; otherwise an accidental reorder would pass unnoticed.
-  if (plan.operations.some(operation => operation.type === 'move_question')) {
-    const wanted = expected.items.map(item => item.questionId).join('|');
-    const got = actual.items.map(item => item.questionId).join('|');
-    if (wanted !== got) return { ok: false, reason: 'changed_fields', detail: 'The questions are not in the proposed order.' };
+  if (actual.title !== expected.title) return { ok: false, reason: 'value_mismatch', detail: 'The form title did not change as proposed.' };
+  if ((actual.description ?? '') !== expected.description) return { ok: false, reason: 'value_mismatch', detail: 'The form description did not change as proposed.' };
+  for (const [index, want] of expected.items.entries()) {
+    const got = actual.items[index];
+    if (want.existingItem) {
+      if (got.questionId !== want.existingItem.questionId) {
+        return { ok: false, reason: 'changed_fields', detail: 'The questions are not in the proposed order.' };
+      }
+      const title = want.question?.title ?? want.existingItem.title;
+      const description = want.question ? (want.question.description ?? '') : (want.existingItem.description ?? '');
+      const required = want.question?.required ?? want.existingItem.required ?? false;
+      const options = want.question?.options ?? want.existingItem.options ?? [];
+      if (got.title !== title) return { ok: false, reason: 'value_mismatch', detail: `The title of “${title}” did not change as proposed.` };
+      if ((got.description ?? '') !== description) return { ok: false, reason: 'value_mismatch', detail: `The description of “${title}” did not change as proposed.` };
+      if ((got.required ?? false) !== required) return { ok: false, reason: 'value_mismatch', detail: `The required setting of “${title}” did not change as proposed.` };
+      if (JSON.stringify(got.options ?? []) !== JSON.stringify(options)) return { ok: false, reason: 'value_mismatch', detail: `The options of “${title}” did not change as proposed.` };
+      continue;
+    }
+    const added = want.question;
+    if (!added || (got.questionId !== undefined && kept.includes(got.questionId))) {
+      return { ok: false, reason: 'changed_fields', detail: 'A proposed new question is not where the proposal put it.' };
+    }
+    const type = added.type === 'checkboxes' ? 'multiple_choice' : added.type;
+    if (got.title !== added.title || got.questionType !== type ||
+        (got.required ?? false) !== added.required ||
+        (got.description ?? '') !== (added.description ?? '') ||
+        JSON.stringify(got.options ?? []) !== JSON.stringify(added.options ?? [])) {
+      return { ok: false, reason: 'value_mismatch', detail: `The new question “${added.title}” did not arrive as proposed.` };
+    }
   }
   return { ok: true };
 }

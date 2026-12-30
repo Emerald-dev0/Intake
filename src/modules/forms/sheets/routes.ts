@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import type { PublicLibraryForm } from '../../../shared/forms.ts';
 import type { Entitlement } from '../../credits/entitlements.ts';
 import { isProActive } from '../../credits/entitlements.ts';
@@ -7,11 +7,12 @@ import { hasScope } from '../../providers/oauth.ts';
 import { SHEETS_SCOPE, type AuthorizedConnection } from '../../providers/service.ts';
 import { createGoogleSheetsClient, isSpreadsheetId, type GoogleSheetsClient } from './client.ts';
 import { assessWorksheet, type WorksheetAssessment } from './destination.ts';
-import { publicPickerConfig, readPickerConfig, type PickerConfig } from './picker.ts';
+import { PICKER_DISABLED_PROBLEM, readPickerConfig, type PickerConfig } from './picker.ts';
 import { headerFor, headerSignature } from './sync.ts';
 import type { SheetSyncRecord, SheetsSyncStore } from './store.ts';
 import { consumeRequestLimit, setRateLimitHeaders, type AbuseScope, type RateLimitStore } from '../../security/rate-limit.ts';
 import type { SessionUser } from '../../providers/service.ts';
+import { trustedMutation } from '../../providers/routes.ts';
 
 export interface SheetsRouterDeps {
   getSession: (req: Request) => Promise<SessionUser | null>;
@@ -25,6 +26,7 @@ export interface SheetsRouterDeps {
   sheets?: GoogleSheetsClient;
   abuseLimiter?: RateLimitStore;
   picker?: PickerConfig;
+  env?: NodeJS.ProcessEnv;
 }
 
 export type SheetsUiState =
@@ -90,13 +92,14 @@ function publicSync(record: SheetSyncRecord): SheetsStatusBody['sync'] {
 export function sheetsStatusBody(
   record: SheetSyncRecord | null,
   grant: 'ok' | 'missing_scope' | 'reconnect',
-  picker: PickerConfig,
+  _picker: PickerConfig,
 ): SheetsStatusBody {
   return {
     state: sheetsUiState(record, grant),
     canSync: grant === 'ok',
-    canPick: picker.available && grant === 'ok',
-    pickerProblem: picker.problem,
+    // Off until a drive.file-only token exists; see picker.ts. Never the server's token (SEC-4).
+    canPick: false,
+    pickerProblem: PICKER_DISABLED_PROBLEM,
     sync: record ? publicSync(record) : null,
   };
 }
@@ -127,6 +130,22 @@ export function createSheetsRouter(deps: SheetsRouterDeps): Router {
   router.use((_req, res, next) => {
     res.set('Cache-Control', 'no-store');
     next();
+  });
+
+  // Cross-site mutations are refused before the body is read (SEC-6), as in the forms router.
+  router.use((req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+    if (!trustedMutation(req, deps.env ?? process.env)) {
+      return res.status(403).json({
+        error: 'This request did not come from Intake, so it was rejected. Nothing was changed.',
+        code: 'forbidden',
+      });
+    }
+    return next();
+  });
+  router.use((req, res, next) => {
+    if (req.method !== 'POST') return next();
+    return express.json({ limit: '16kb', strict: true })(req, res, next);
   });
 
   type LiveConnection = Extract<AuthorizedConnection, { ok: true }>;
@@ -406,27 +425,12 @@ export function createSheetsRouter(deps: SheetsRouterDeps): Router {
     }
   }
 
-  // Only the short-lived drive.file access token. The refresh token stays encrypted in the database.
+  // No token is handed out: the server's Google token carries the whole merged grant, not
+  // drive.file only, and provider tokens never reach the browser (SEC-4). See picker.ts.
   router.get('/:id/sheets/picker', async (req, res) => {
     const access = await authorize(req, res, 'forms.sheets');
     if (!access) return;
-    if (!pickerConfig.available) {
-      return res.status(503).json({
-        error: pickerConfig.problem ?? 'Choosing an existing spreadsheet is not set up on this server.',
-        code: 'picker_unavailable',
-      });
-    }
-    const expiresAt = access.connection.accessTokenExpiresAt;
-    if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) {
-      return res.status(409).json({
-        error: 'Intake’s Google access has just expired. Reconnect Google Forms, then try again.',
-        code: 'token_expired',
-      });
-    }
-    return res.json(publicPickerConfig(pickerConfig, {
-      accessToken: access.connection.accessToken,
-      expiresAt: expiresAt ?? new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-    }));
+    return res.status(503).json({ error: PICKER_DISABLED_PROBLEM, code: 'picker_unavailable' });
   });
 
   router.post('/:id/sheets/inspect', async (req, res) => {
@@ -545,6 +549,17 @@ export function createSheetsRouter(deps: SheetsRouterDeps): Router {
     if (!record) return res.status(503).json({ error: 'Intake could not save the connection to that spreadsheet. Try again.' });
 
     return res.status(201).json(sheetsStatusBody(record, 'ok', pickerConfig));
+  });
+
+  router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    const type = typeof error === 'object' && error !== null ? (error as { type?: unknown }).type : undefined;
+    if (type === 'entity.too.large') {
+      return res.status(413).json({ error: 'That request is too large. Nothing was changed.', code: 'invalid_request' });
+    }
+    if (type === 'entity.parse.failed' || type === 'encoding.unsupported' || type === 'charset.unsupported') {
+      return res.status(400).json({ error: 'That request could not be read. Nothing was changed.', code: 'invalid_request' });
+    }
+    return next(error);
   });
 
   return router;

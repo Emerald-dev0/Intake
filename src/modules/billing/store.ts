@@ -5,6 +5,8 @@ import type {
   BillingSubscriptionStatus, BillingWebhookEvent, PaymentStatus,
 } from './types.ts';
 import type { BillingCurrency, BillingPlanId, CreditPackId } from '../plans/plans.ts';
+import { purchasedGrantOperationKey } from '../credits/ledger.ts';
+import { PURCHASED_PERIOD_KEY } from '../credits/entitlements.ts';
 
 export interface BillingStore {
   getCustomer(userId: string): Promise<BillingCustomer | null>;
@@ -61,6 +63,15 @@ export interface BillingStore {
   }): Promise<BillingCreditPurchase>;
   getCreditPurchase(id: string): Promise<BillingCreditPurchase | null>;
   grantCreditPurchase(id: string): Promise<BillingCreditPurchase | null>;
+  /**
+   * Moves a purchase from pending to granted exactly once. The Postgres store
+   * inserts the credit_purchase ledger row in the same transaction and reports
+   * ledgerGranted; the memory store cannot reach the ledger, so the caller
+   * grants through the credit service (idempotent by purchase id) instead.
+   */
+  claimCreditPurchaseGrant(id: string): Promise<{ purchase: BillingCreditPurchase; ledgerGranted: boolean } | null>;
+  refundCreditPurchase(id: string): Promise<BillingCreditPurchase | null>;
+  failCreditPurchase(id: string): Promise<BillingCreditPurchase | null>;
   listCreditPurchases(userId: string, options: { limit: number; offset: number }): Promise<{ items: BillingCreditPurchase[]; total: number }>;
   getPurchasedCreditBalance(userId: string): Promise<number>;
 
@@ -241,6 +252,65 @@ export function createPostgresBillingStore(pool: Pool): BillingStore {
       return result.rows[0] ? mapCreditPurchase(result.rows[0]) : null;
     },
 
+    async claimCreditPurchaseGrant(id) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query(
+          `UPDATE billing_credit_purchase
+           SET status = 'granted', granted_at = now(), updated_at = now()
+           WHERE id = $1 AND status = 'pending'
+           RETURNING *`,
+          [id],
+        );
+        if (!result.rows[0]) {
+          await client.query('ROLLBACK');
+          return null;
+        }
+        const purchase = mapCreditPurchase(result.rows[0]);
+        const existing = await client.query(
+          `SELECT id FROM credit_ledger WHERE user_id = $1 AND entry_type = 'credit_purchase' AND operation_key = $2`,
+          [purchase.userId, purchasedGrantOperationKey(purchase.id)],
+        );
+        if (!existing.rowCount) {
+          await client.query(
+            `INSERT INTO credit_ledger (user_id, entry_type, bucket, credits, period_key, operation_key, operation_type, note)
+             VALUES ($1, 'credit_purchase', 'purchased', $2, $3, $4, 'credit_purchase', 'credit pack purchase')`,
+            [purchase.userId, purchase.credits, PURCHASED_PERIOD_KEY, purchasedGrantOperationKey(purchase.id)],
+          );
+        }
+        await client.query('COMMIT');
+        return { purchase, ledgerGranted: true };
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+
+    async refundCreditPurchase(id) {
+      const result = await pool.query(
+        `UPDATE billing_credit_purchase
+         SET status = 'refunded', updated_at = now()
+         WHERE id = $1 AND status IN ('pending', 'granted')
+         RETURNING *`,
+        [id],
+      );
+      return result.rows[0] ? mapCreditPurchase(result.rows[0]) : null;
+    },
+
+    async failCreditPurchase(id) {
+      const result = await pool.query(
+        `UPDATE billing_credit_purchase
+         SET status = 'failed', updated_at = now()
+         WHERE id = $1 AND status = 'pending'
+         RETURNING *`,
+        [id],
+      );
+      return result.rows[0] ? mapCreditPurchase(result.rows[0]) : null;
+    },
+
     async listCreditPurchases(userId, options) {
       const [items, countResult] = await Promise.all([
         pool.query(
@@ -258,15 +328,9 @@ export function createPostgresBillingStore(pool: Pool): BillingStore {
 
     async getPurchasedCreditBalance(userId) {
       const result = await pool.query(
-        `SELECT COALESCE(
-          (SELECT COALESCE(SUM(credits), 0) FROM credit_ledger
-           WHERE user_id = $1 AND entry_type = 'credit_purchase'),
-          0
-        ) + (
-          SELECT COALESCE(SUM(credits), 0) FROM credit_ledger
-          WHERE user_id = $1 AND entry_type = 'ai_consumption' AND bucket = 'purchased'
-        ) AS balance`,
-        [userId],
+        `SELECT COALESCE(SUM(credits), 0) AS balance FROM credit_ledger
+         WHERE user_id = $1 AND bucket = 'purchased' AND period_key = $2`,
+        [userId, PURCHASED_PERIOD_KEY],
       );
       return Number(result.rows[0]?.balance ?? 0);
     },
@@ -514,6 +578,24 @@ export function createMemoryBillingStore(): BillingStore {
       const p = creditPurchases.get(id);
       if (!p || p.status !== 'pending') return null;
       p.status = 'granted'; p.grantedAt = new Date(); p.updatedAt = new Date();
+      return { ...p };
+    },
+    async claimCreditPurchaseGrant(id) {
+      const p = creditPurchases.get(id);
+      if (!p || p.status !== 'pending') return null;
+      p.status = 'granted'; p.grantedAt = new Date(); p.updatedAt = new Date();
+      return { purchase: { ...p }, ledgerGranted: false };
+    },
+    async refundCreditPurchase(id) {
+      const p = creditPurchases.get(id);
+      if (!p || (p.status !== 'pending' && p.status !== 'granted')) return null;
+      p.status = 'refunded'; p.updatedAt = new Date();
+      return { ...p };
+    },
+    async failCreditPurchase(id) {
+      const p = creditPurchases.get(id);
+      if (!p || p.status !== 'pending') return null;
+      p.status = 'failed'; p.updatedAt = new Date();
       return { ...p };
     },
     async listCreditPurchases(userId, options) {

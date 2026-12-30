@@ -1,9 +1,8 @@
 /** Amounts are integer cents. Every mutation is idempotent: the same event twice has the effect of once. */
 
-import { randomUUID } from 'node:crypto';
 import type { CreditService } from '../credits/service.ts';
 import type { EntitlementPlanId } from '../plans/plans.ts';
-import { PLANS, entitlementPlanFor, type BillingCurrency, type BillingPlanId, type CreditPackId } from '../plans/plans.ts';
+import { PLANS, entitlementPlanFor, isBillingPlanId, isCreditPackId, type BillingCurrency, type BillingPlanId, type CreditPackId } from '../plans/plans.ts';
 import { effectiveCreditPackDefinition, effectivePlanDefinition } from '../plans/settings.ts';
 // Amounts honour admin overrides from billing_settings.
 const planDefinition = effectivePlanDefinition;
@@ -18,6 +17,7 @@ export type BillingEventType =
   | 'subscription_canceled'
   | 'subscription_ending'
   | 'subscription_ended'
+  | 'subscription_past_due'
   | 'payment_success'
   | 'payment_failed'
   | 'credit_pack_purchased'
@@ -43,7 +43,7 @@ export interface BillingService {
     periodStart: Date;
     periodEnd: Date;
     webhookEventId?: string;
-  }): Promise<void>;
+  }): Promise<boolean>;
 
   renewSubscription(input: {
     userId: string;
@@ -53,7 +53,7 @@ export interface BillingService {
     newPeriodEnd: Date;
     amountCents: number;
     webhookEventId?: string;
-  }): Promise<void>;
+  }): Promise<boolean>;
 
   cancelSubscription(input: {
     userId: string;
@@ -71,8 +71,9 @@ export interface BillingService {
     userId: string;
     pack: CreditPackId;
     providerTransactionId: string | null;
+    purchaseId?: string | null;
     webhookEventId?: string;
-  }): Promise<void>;
+  }): Promise<boolean>;
 
   recordPaymentSuccess(input: {
     userId: string;
@@ -130,6 +131,23 @@ function addInterval(start: Date, interval: 'month' | 'year'): Date {
 export function createBillingService(options: BillingServiceOptions): BillingService {
   const now = options.now ?? (() => new Date());
   const report = options.onError ?? (() => undefined);
+  // Concurrent deliveries of one event run one at a time in this process; the
+  // second then sees the stored event as processed. Effect-level guards below
+  // (transaction id, purchase claim) cover redelivery under a new event id.
+  const webhookQueues = new Map<string, Promise<unknown>>();
+
+  function serializedWebhook<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = webhookQueues.get(key) ?? Promise.resolve();
+    const next = previous.then(work, work);
+    webhookQueues.set(key, next.then(() => undefined, () => undefined));
+    return next;
+  }
+
+  async function paymentAlreadySucceeded(providerTransactionId: string | null): Promise<boolean> {
+    if (!providerTransactionId) return false;
+    const existing = await options.store.getPaymentByProviderTransactionId(providerTransactionId);
+    return existing?.status === 'succeeded';
+  }
 
   async function emitEvent(event: BillingEvent): Promise<void> {
     if (options.onBillingEvent) {
@@ -139,6 +157,74 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
         report('Billing event handler failed', error);
       }
     }
+  }
+
+  async function markPastDue(userId: string): Promise<boolean> {
+    const subscription = await options.store.getSubscription(userId);
+    if (!subscription) return false;
+    await options.store.updateSubscription(subscription.id, { status: 'past_due' });
+    // Stored plan stays Pro with a past_due status; entitlement reads treat
+    // that as Free, so the reserve stops counting until a payment succeeds.
+    await options.credits.setPlan(userId, {
+      plan: entitlementPlanFor(subscription.plan),
+      subscriptionStatus: 'past_due',
+      periodStart: subscription.currentPeriodStart,
+      periodEnd: subscription.currentPeriodEnd,
+    });
+    await emitEvent({ type: 'subscription_past_due', userId, data: { plan: subscription.plan } });
+    return true;
+  }
+
+  async function handleRefund(event: WebhookEvent, userId: string): Promise<boolean> {
+    const payment = event.transactionId
+      ? await options.store.getPaymentByProviderTransactionId(event.transactionId)
+      : null;
+    const purpose = typeof event.metadata.purpose === 'string' ? event.metadata.purpose : payment?.purpose;
+
+    if (payment && payment.status !== 'refunded') {
+      await options.store.updatePayment(payment.id, { status: 'refunded' });
+    }
+
+    if (purpose === 'credit_pack') {
+      const purchaseId = typeof event.metadata.purchaseId === 'string'
+        ? event.metadata.purchaseId
+        : payment?.creditPurchaseId ?? null;
+      let purchase = purchaseId ? await options.store.getCreditPurchase(purchaseId) : null;
+      if (!purchase && isCreditPackId(event.metadata.pack)) {
+        const purchases = await options.store.listCreditPurchases(userId, { limit: 50, offset: 0 });
+        purchase = purchases.items.find(p => p.pack === event.metadata.pack && p.status === 'granted') ?? null;
+      }
+      if (!purchase || purchase.userId !== userId) {
+        report('Refund for unknown credit purchase', { eventId: event.id, userId });
+        return false;
+      }
+      await options.store.refundCreditPurchase(purchase.id);
+      // Idempotent by purchase id, so a redelivered refund revokes once.
+      await options.credits.revokePurchasedCredits({
+        userId, purchaseId: purchase.id, credits: purchase.credits, now: now(),
+      });
+      return true;
+    }
+
+    // A refunded subscription payment revokes Pro now, not at period end.
+    const subscription = await options.store.getSubscription(userId);
+    if (subscription) {
+      await options.store.updateSubscription(subscription.id, {
+        status: 'canceled', cancelAtPeriodEnd: false, canceledAt: now(),
+      });
+    }
+    await options.credits.setPlan(userId, {
+      plan: 'free', subscriptionStatus: 'canceled', periodStart: null, periodEnd: null,
+    });
+    await emitEvent({
+      type: 'subscription_ended', userId,
+      data: { plan: subscription?.plan ?? null, refunded: true },
+    });
+    return true;
+  }
+
+  function amountMatches(event: WebhookEvent, amountCents: number, currency: string): boolean {
+    return event.amountCents === amountCents && event.currency === currency;
   }
 
   return {
@@ -188,22 +274,8 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
       const pack = creditPackDefinition(input.pack);
       if (!pack.active) throw new Error('This credit pack is not currently available');
 
-      const checkoutInput: CreateCheckoutInput = {
-        amountCents: pack.priceCents,
-        currency: pack.currency,
-        description: `Intake ${pack.label} credit pack (${pack.credits} credits)`,
-        successUrl: input.successUrl,
-        cancelUrl: input.cancelUrl,
-        customerEmail: input.customerEmail,
-        metadata: {
-          purpose: 'credit_pack',
-          pack: input.pack,
-          userId: input.userId,
-        },
-      };
-
-      const session = await options.paymentProvider.createCheckout(checkoutInput);
-
+      // The purchase exists before checkout so the provider metadata names the
+      // exact purchase a later webhook must grant, not the newest pending one.
       const purchase = await options.store.createCreditPurchase({
         userId: input.userId,
         pack: input.pack,
@@ -211,6 +283,27 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
         amountCents: pack.priceCents,
         currency: pack.currency,
       });
+
+      let session;
+      try {
+        session = await options.paymentProvider.createCheckout({
+          amountCents: pack.priceCents,
+          currency: pack.currency,
+          description: `Intake ${pack.label} credit pack (${pack.credits} credits)`,
+          successUrl: input.successUrl,
+          cancelUrl: input.cancelUrl,
+          customerEmail: input.customerEmail,
+          metadata: {
+            purpose: 'credit_pack',
+            pack: input.pack,
+            userId: input.userId,
+            purchaseId: purchase.id,
+          },
+        });
+      } catch (error) {
+        await options.store.failCreditPurchase(purchase.id).catch(() => undefined);
+        throw error;
+      }
 
       await options.store.createPayment({
         userId: input.userId,
@@ -230,6 +323,9 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
     async activateSubscription(input) {
       const plan = planDefinition(input.plan);
       const entitlementPlan = entitlementPlanFor(input.plan);
+
+      // One paid transaction activates once, however often it is redelivered.
+      if (await paymentAlreadySucceeded(input.providerTransactionId)) return false;
 
       if (input.providerTransactionId) {
         await this.recordPaymentSuccess({
@@ -270,26 +366,6 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
         periodEnd: input.periodEnd,
       });
 
-      if (plan.subscriptionCreditsPerPeriod > 0) {
-        const periodKey = input.periodStart.toISOString().slice(0, 7);
-        await options.credits.recordUsage({
-          userId: input.userId,
-          operationKey: `subscription_grant_${periodKey}_${randomUUID().slice(0, 8)}`,
-          operationType: 'form_create',
-          provider: 'billing',
-          model: null,
-          inputTokens: null,
-          outputTokens: null,
-          totalTokens: null,
-          latencyMs: null,
-          outcome: 'succeeded',
-          errorCategory: null,
-          creditCost: 0,
-          operationId: randomUUID(),
-        });
-        // The ledger grants subscription credits once it sees the new period.
-      }
-
       await emitEvent({
         type: 'subscription_started',
         userId: input.userId,
@@ -302,14 +378,18 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
           periodEnd: input.periodEnd.toISOString(),
         },
       });
+      return true;
     },
 
     async renewSubscription(input) {
       const subscription = await options.store.getSubscription(input.userId);
       if (!subscription) {
         report('Renewal for unknown subscription', { userId: input.userId, providerSubscriptionId: input.providerSubscriptionId });
-        return;
+        return false;
       }
+
+      // One paid transaction renews once, however often it is redelivered.
+      if (await paymentAlreadySucceeded(input.providerTransactionId)) return false;
 
       if (input.providerTransactionId) {
         await this.recordPaymentSuccess({
@@ -346,6 +426,7 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
           amountCents: input.amountCents,
         },
       });
+      return true;
     },
 
     async cancelSubscription(input) {
@@ -402,61 +483,73 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
     },
 
     async grantCreditPack(input) {
-      const pack = creditPackDefinition(input.pack);
 
-      const purchases = await options.store.listCreditPurchases(input.userId, { limit: 50, offset: 0 });
-      const pendingPurchase = purchases.items.find(
-        p => p.pack === input.pack && p.status === 'pending'
-      );
-
-      if (!pendingPurchase) {
-        report('Credit pack grant: no pending purchase found', { userId: input.userId, pack: input.pack });
-        return;
+      // Grant the paid purchase when it is named; only fall back to the newest
+      // pending purchase for checkouts created before metadata carried the id.
+      let purchase = null;
+      if (input.purchaseId) {
+        const named = await options.store.getCreditPurchase(input.purchaseId);
+        if (!named || named.userId !== input.userId || named.pack !== input.pack) {
+          report('Credit pack grant: named purchase does not match', { userId: input.userId, pack: input.pack });
+          return false;
+        }
+        purchase = named;
+      } else {
+        const purchases = await options.store.listCreditPurchases(input.userId, { limit: 50, offset: 0 });
+        purchase = purchases.items.find(p => p.pack === input.pack && p.status === 'pending')
+          ?? purchases.items.find(p => p.pack === input.pack && p.status === 'granted')
+          ?? null;
       }
+
+      if (!purchase) {
+        report('Credit pack grant: no pending purchase found', { userId: input.userId, pack: input.pack });
+        return false;
+      }
+      if (purchase.status === 'refunded' || purchase.status === 'failed') return false;
 
       if (input.providerTransactionId) {
         await this.recordPaymentSuccess({
           userId: input.userId,
-          amountCents: pack.priceCents,
-          currency: pack.currency,
+          amountCents: purchase.amountCents,
+          currency: purchase.currency,
           purpose: 'credit_pack',
           providerTransactionId: input.providerTransactionId,
-          creditPurchaseId: pendingPurchase.id,
+          creditPurchaseId: purchase.id,
         });
       }
 
-      // Idempotent: only moves from 'pending'.
-      const granted = await options.store.grantCreditPurchase(pendingPurchase.id);
-      if (!granted) {
-        return;
+      if (purchase.status === 'granted') {
+        // Redelivery, or a purchase granted before the ledger grant existed:
+        // the ledger insert is idempotent by purchase id, so this only repairs.
+        await options.credits.grantPurchasedCredits({
+          userId: input.userId, purchaseId: purchase.id, credits: purchase.credits, now: now(),
+        });
+        return false;
       }
 
-      await options.credits.recordUsage({
-        userId: input.userId,
-        operationKey: `credit_purchase_${pendingPurchase.id}`,
-        operationType: 'form_create',
-        provider: 'billing',
-        model: null,
-        inputTokens: null,
-        outputTokens: null,
-        totalTokens: null,
-        latencyMs: null,
-        outcome: 'succeeded',
-        errorCategory: null,
-        creditCost: 0,
-        operationId: randomUUID(),
-      });
+      // Postgres marks the purchase granted and inserts the credit_purchase
+      // ledger row in one transaction. The memory store cannot reach the
+      // ledger, so grant through the credit service there; either way the
+      // ledger row is keyed by purchase id and inserted at most once.
+      const claimed = await options.store.claimCreditPurchaseGrant(purchase.id);
+      if (!claimed) return false;
+      if (!claimed.ledgerGranted) {
+        await options.credits.grantPurchasedCredits({
+          userId: input.userId, purchaseId: purchase.id, credits: purchase.credits, now: now(),
+        });
+      }
 
       await emitEvent({
         type: 'credit_pack_purchased',
         userId: input.userId,
         data: {
           pack: input.pack,
-          credits: pack.credits,
-          amountCents: pack.priceCents,
-          purchaseId: pendingPurchase.id,
+          credits: purchase.credits,
+          amountCents: purchase.amountCents,
+          purchaseId: purchase.id,
         },
       });
+      return true;
     },
 
     async recordPaymentSuccess(input) {
@@ -479,6 +572,10 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
     },
 
     async recordPaymentFailure(input) {
+      if (input.providerTransactionId) {
+        const existing = await options.store.getPaymentByProviderTransactionId(input.providerTransactionId);
+        if (existing) return;
+      }
       await options.store.createPayment({
         userId: input.userId,
         amountCents: input.amountCents ?? 0,
@@ -500,100 +597,141 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
     },
 
     async processWebhookEvent(event) {
-      const { isNew, event: storedEvent } = await options.store.recordWebhookEvent({
-        provider: options.paymentProvider.id,
-        eventId: event.id,
-        eventType: event.type,
-        payload: event.rawPayload,
-      });
-
-      if (!isNew && storedEvent.processed) {
-        return { processed: false, duplicate: true };
+      // No event id means no idempotency key; never process it.
+      if (!event.id) {
+        report('Webhook event missing id', { type: event.type });
+        return { processed: false, duplicate: false };
       }
+      return serializedWebhook(`${options.paymentProvider.id}:${event.id}`, async () => {
+        const { isNew, event: storedEvent } = await options.store.recordWebhookEvent({
+          provider: options.paymentProvider.id,
+          eventId: event.id,
+          eventType: event.type,
+          payload: event.rawPayload,
+        });
 
-      const metadata = event.metadata;
-      const userId = typeof metadata.userId === 'string' ? metadata.userId : null;
-
-      if (!userId) {
-        report('Webhook event missing userId in metadata', { eventId: event.id, type: event.type });
-        await options.store.markWebhookProcessed(storedEvent.id);
-        return { processed: true, duplicate: false };
-      }
-
-      try {
-        // Security: only signed webhook events drive the lifecycle. A customer returning from checkout proves nothing.
-        const lifecycle = event.type.toLowerCase();
-        if (lifecycle === 'subscription.renewed' || lifecycle === 'subscription.charged' || lifecycle === 'invoice.paid') {
-          const subscription = await options.store.getSubscription(userId);
-          const periodStart = readDate(metadata.periodStart) ?? subscription?.currentPeriodEnd ?? now();
-          const periodEnd = readDate(metadata.periodEnd) ?? addInterval(periodStart, subscription?.interval ?? 'month');
-          await this.renewSubscription({
-            userId,
-            providerSubscriptionId: typeof metadata.subscriptionId === 'string' ? metadata.subscriptionId : (event.transactionId ?? ''),
-            providerTransactionId: event.transactionId,
-            newPeriodStart: periodStart,
-            newPeriodEnd: periodEnd,
-            amountCents: event.amountCents ?? 0,
-            webhookEventId: event.id,
-          });
-        } else if (lifecycle === 'subscription.canceled' || lifecycle === 'subscription.cancelled') {
-          await this.cancelSubscription({
-            userId,
-            providerSubscriptionId: typeof metadata.subscriptionId === 'string' ? metadata.subscriptionId : undefined,
-            cancelAtPeriodEnd: metadata.cancelAtPeriodEnd !== false,
-            webhookEventId: event.id,
-          });
-        } else if (lifecycle === 'subscription.expired' || lifecycle === 'subscription.ended') {
-          await this.expireSubscription({ userId, webhookEventId: event.id });
-        } else if (event.status === 'succeeded') {
-          const purpose = metadata.purpose;
-          if (purpose === 'subscription') {
-            const plan = metadata.plan as BillingPlanId;
-            const periodStart = now();
-            const planDef = planDefinition(plan);
-            const periodEnd = new Date(periodStart);
-            if (planDef.interval === 'month') {
-              periodEnd.setUTCMonth(periodEnd.getUTCMonth() + 1);
-            } else {
-              periodEnd.setUTCFullYear(periodEnd.getUTCFullYear() + 1);
-            }
-
-            await this.activateSubscription({
-              userId,
-              plan,
-              providerSubscriptionId: event.transactionId,
-              providerTransactionId: event.transactionId,
-              periodStart,
-              periodEnd,
-              webhookEventId: event.id,
-            });
-          } else if (purpose === 'credit_pack') {
-            const pack = metadata.pack as CreditPackId;
-            await this.grantCreditPack({
-              userId,
-              pack,
-              providerTransactionId: event.transactionId,
-              webhookEventId: event.id,
-            });
-          }
-        } else if (event.status === 'failed') {
-          const purpose = metadata.purpose as PaymentPurpose ?? 'subscription';
-          await this.recordPaymentFailure({
-            userId,
-            amountCents: event.amountCents,
-            currency: event.currency,
-            purpose,
-            providerTransactionId: event.transactionId,
-            webhookEventId: event.id,
-          });
+        if (!isNew && storedEvent.processed) {
+          return { processed: false, duplicate: true };
         }
 
-        await options.store.markWebhookProcessed(storedEvent.id);
-        return { processed: true, duplicate: false };
-      } catch (error) {
-        report('Webhook processing failed', error);
-        throw error;
-      }
+        const metadata = event.metadata;
+        const userId = typeof metadata.userId === 'string' && metadata.userId ? metadata.userId : null;
+        if (!userId) {
+          report('Webhook event missing userId in metadata', { eventId: event.id, type: event.type });
+          await options.store.markWebhookProcessed(storedEvent.id);
+          return { processed: false, duplicate: false };
+        }
+
+        try {
+          // Security: only signed webhook events drive the lifecycle. A customer returning from checkout proves nothing.
+          // Amounts are checked against the server price; a signed event for the
+          // wrong amount grants nothing.
+          const lifecycle = event.type.toLowerCase();
+          let processed = false;
+
+          if (event.status === 'refunded' || lifecycle.includes('refund')) {
+            processed = await handleRefund(event, userId);
+          } else if (lifecycle === 'subscription.past_due' || lifecycle === 'invoice.payment_failed') {
+            processed = await markPastDue(userId);
+          } else if (lifecycle === 'subscription.renewed' || lifecycle === 'subscription.charged' || lifecycle === 'invoice.paid') {
+            const subscription = await options.store.getSubscription(userId);
+            if (!subscription) {
+              report('Renewal for unknown subscription', { eventId: event.id, userId });
+            } else if (!event.transactionId) {
+              report('Renewal without a transaction id', { eventId: event.id, userId });
+            } else if (!amountMatches(event, planDefinition(subscription.plan).priceCents, planDefinition(subscription.plan).currency)) {
+              report('Renewal amount does not match the server price', { eventId: event.id, userId });
+            } else {
+              const periodStart = readDate(metadata.periodStart) ?? subscription.currentPeriodEnd ?? now();
+              const periodEnd = readDate(metadata.periodEnd) ?? addInterval(periodStart, subscription.interval ?? 'month');
+              processed = await this.renewSubscription({
+                userId,
+                providerSubscriptionId: typeof metadata.subscriptionId === 'string' ? metadata.subscriptionId : event.transactionId,
+                providerTransactionId: event.transactionId,
+                newPeriodStart: periodStart,
+                newPeriodEnd: periodEnd,
+                amountCents: event.amountCents ?? 0,
+                webhookEventId: event.id,
+              });
+            }
+          } else if (lifecycle === 'subscription.canceled' || lifecycle === 'subscription.cancelled') {
+            await this.cancelSubscription({
+              userId,
+              providerSubscriptionId: typeof metadata.subscriptionId === 'string' ? metadata.subscriptionId : undefined,
+              cancelAtPeriodEnd: metadata.cancelAtPeriodEnd !== false,
+              webhookEventId: event.id,
+            });
+            processed = true;
+          } else if (lifecycle === 'subscription.expired' || lifecycle === 'subscription.ended') {
+            await this.expireSubscription({ userId, webhookEventId: event.id });
+            processed = true;
+          } else if (event.status === 'succeeded') {
+            if (!event.transactionId) {
+              report('Payment without a transaction id', { eventId: event.id, userId });
+            } else if (metadata.purpose === 'subscription') {
+              const plan = metadata.plan;
+              if (!isBillingPlanId(plan) || plan === 'free') {
+                report('Payment for an unknown plan', { eventId: event.id, userId });
+              } else if (!amountMatches(event, planDefinition(plan).priceCents, planDefinition(plan).currency)) {
+                report('Payment amount does not match the server price', { eventId: event.id, userId });
+              } else {
+                const periodStart = now();
+                const periodEnd = addInterval(periodStart, planDefinition(plan).interval);
+                processed = await this.activateSubscription({
+                  userId,
+                  plan,
+                  providerSubscriptionId: event.transactionId,
+                  providerTransactionId: event.transactionId,
+                  periodStart,
+                  periodEnd,
+                  webhookEventId: event.id,
+                });
+              }
+            } else if (metadata.purpose === 'credit_pack') {
+              const pack = metadata.pack;
+              const purchaseId = typeof metadata.purchaseId === 'string' ? metadata.purchaseId : null;
+              const purchase = purchaseId ? await options.store.getCreditPurchase(purchaseId) : null;
+              if (!isCreditPackId(pack)) {
+                report('Payment for an unknown credit pack', { eventId: event.id, userId });
+              } else if (purchaseId && (!purchase || purchase.userId !== userId)) {
+                report('Payment for an unknown credit purchase', { eventId: event.id, userId });
+              } else if (!amountMatches(event, purchase?.amountCents ?? creditPackDefinition(pack).priceCents, purchase?.currency ?? creditPackDefinition(pack).currency)) {
+                report('Credit pack amount does not match the server price', { eventId: event.id, userId });
+              } else {
+                processed = await this.grantCreditPack({
+                  userId,
+                  pack,
+                  providerTransactionId: event.transactionId,
+                  purchaseId,
+                  webhookEventId: event.id,
+                });
+              }
+            } else {
+              report('Payment with an unknown purpose', { eventId: event.id, userId });
+            }
+          } else if (event.status === 'failed') {
+            const purpose: PaymentPurpose = metadata.purpose === 'credit_pack' || metadata.purpose === 'subscription_renewal'
+              ? metadata.purpose
+              : 'subscription';
+            await this.recordPaymentFailure({
+              userId,
+              amountCents: event.amountCents,
+              currency: event.currency,
+              purpose,
+              providerTransactionId: event.transactionId,
+              webhookEventId: event.id,
+            });
+            if (purpose === 'subscription_renewal') await markPastDue(userId);
+            processed = true;
+          }
+
+          await options.store.markWebhookProcessed(storedEvent.id);
+          return { processed, duplicate: false };
+        } catch (error) {
+          report('Webhook processing failed', error);
+          throw error;
+        }
+      });
     },
 
     async getBillingSummary(userId) {
@@ -603,7 +741,8 @@ export function createBillingService(options: BillingServiceOptions): BillingSer
       return {
         plan: entitlement.plan as EntitlementPlanId,
         subscriptionStatus: subscription?.status ?? 'none',
-        subscriptionActive: subscription?.status === 'active',
+        subscriptionActive: (subscription?.status === 'active' || subscription?.status === 'trialing')
+          && (!subscription.currentPeriodEnd || subscription.currentPeriodEnd.getTime() > now().getTime()),
         nextRenewalDate: subscription?.currentPeriodEnd?.toISOString() ?? null,
         cancelAtPeriodEnd: subscription?.cancelAtPeriodEnd ?? false,
       };

@@ -142,6 +142,16 @@ export interface DevNotifyPreference {
   updatedAt: Date;
 }
 
+/** A uniqueness rule the database (or the memory store) enforced at insert time. */
+export class DevStoreConflictError extends Error {
+  readonly code: 'source_operation_key_conflict' | 'slug_conflict';
+  constructor(code: 'source_operation_key_conflict' | 'slug_conflict') {
+    super(code);
+    this.code = code;
+    this.name = 'DevStoreConflictError';
+  }
+}
+
 export interface DevStore {
   listProjects(userId: string): Promise<DevProject[]>;
   getProject(userId: string, projectId: string): Promise<DevProject | null>;
@@ -153,7 +163,11 @@ export interface DevStore {
   listForms(projectId: string): Promise<DevForm[]>;
   getForm(formId: string): Promise<DevForm | null>;
   getFormBySlug(projectId: string, slug: string): Promise<DevForm | null>;
+  getFormBySourceOperationKey(sourceOperationKey: string): Promise<DevForm | null>;
   createForm(form: DevForm): Promise<DevForm>;
+  // Form and its first version in one write, so a proposal is never a form with no questions.
+  // Throws DevStoreConflictError when the slug or the source operation key is already taken.
+  createFormWithVersion(form: DevForm, version: DevFormVersion): Promise<DevForm>;
   updateForm(formId: string, patch: Partial<DevForm>): Promise<DevForm | null>;
 
   listVersions(formId: string): Promise<DevFormVersion[]>;

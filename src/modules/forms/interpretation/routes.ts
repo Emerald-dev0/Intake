@@ -9,9 +9,9 @@ import type { FormEngine } from '../engine.ts';
 import { statusFor, toFailureBody, type FormErrorInfo } from '../errors.ts';
 import { createFormLogger, newRequestId, type FormLogger } from '../logging.ts';
 import { consumeRequestLimit, setRateLimitHeaders, type RateLimitStore } from '../../security/rate-limit.ts';
-import type { AiOperationRunner } from '../../ai/operations.ts';
+import { hashOperationRequest, OperationKeyConflictError, type AiOperationRunner } from '../../ai/operations.ts';
 import { CreditError } from '../../credits/service.ts';
-import { costForFormCreation, creationComplexity } from '../../credits/pricing.ts';
+import { costForFormCreation, creationComplexity, MIN_CREATION_COST } from '../../credits/pricing.ts';
 import { assessInterpretation, InterpretationError, type FormInterpreter, type InterpretationInput, type InterpretationResult } from './interpreter.ts';
 import { parseFormSpecification } from '../validation.ts';
 
@@ -122,6 +122,10 @@ export function createFormDraftRouter(deps: DraftRouterDeps): Router {
   };
 
   function sendOperationFailure(res: Response, error: unknown): null {
+    if (error instanceof OperationKeyConflictError) {
+      send(res, { code: 'invalid_request', message: error.message, retryable: false, outcome: 'not_created' });
+      return null;
+    }
     if (error instanceof CreditError) {
       log('form.credits.rejected', { requestId: requestId(res), userId: user(res).id, reason: error.code });
       send(res, { code: error.code, message: error.message, retryable: error.code !== 'insufficient_credits', outcome: 'not_created' });
@@ -166,7 +170,14 @@ export function createFormDraftRouter(deps: DraftRouterDeps): Router {
       if (!deps.operations) {
         result = (await execute()).value;
       } else {
-        const outcome = await deps.operations.run({ userId: person.id, operationType: operation.type, operationKey: operation.key, execute });
+        const outcome = await deps.operations.run({
+          userId: person.id, operationType: operation.type, operationKey: operation.key,
+          requestHash: hashOperationRequest({
+            mode: input.mode, provider: input.provider, request: input.request,
+            clarification: input.clarification ?? null, specification: input.specification ?? null,
+          }),
+          minimumCost: MIN_CREATION_COST, execute,
+        });
         if (!outcome.ok) {
           const code = outcome.error instanceof InterpretationError ? outcome.error.code : outcome.error instanceof CreditError ? outcome.error.code : 'model_unavailable';
           log('form.interpret.failed', { requestId: id, userId: person.id, mode: input.mode, code, durationMs: Math.round(performance.now() - started) });
