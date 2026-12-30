@@ -323,8 +323,10 @@ export function createFormsRouter(deps: FormsRouterDeps): Router {
     return sendJson(res, 200, { requestId, ok: true, removed: true, message: outcome.message });
   });
 
-  router.use((_req, res) => {
-    res.status(404).json({ error: 'Not found', code: 'invalid_request', requestId: (res.locals.requestId as string | undefined) ?? '' });
+  // Insights and Sheets mount beside this router under /api/forms; their paths are theirs to answer.
+  router.use((req, res, next) => {
+    if (/^\/[^/]+\/(insights|sheets)(\/|$)/.test(req.path)) return next();
+    return res.status(404).json({ error: 'Not found', code: 'invalid_request', requestId: (res.locals.requestId as string | undefined) ?? '' });
   });
 
   router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

@@ -76,6 +76,25 @@ test('Render is API-only and fails closed when Neon is unavailable', async () =>
     const interpret = await post('/api/forms/interpret', JSON.stringify({ provider: 'google', request: 'Register a participant' }), 'application/json', sameOrigin);
     assert.equal(interpret.status, 503, 'session lookup fails closed before model access');
     assert.equal((await interpret.json()).code, 'storage_unavailable');
+    // Insights and Sheets are mounted beside the forms router and must answer for themselves:
+    // with the session store down they fail closed as signed out, not as a forms-router 404/503.
+    const insights = await get('/api/forms/form-1/insights');
+    assert.equal(insights.status, 401, 'insights router is reachable');
+    const sheetsStatus = await get('/api/forms/form-1/sheets');
+    assert.equal(sheetsStatus.status, 401, 'sheets router is reachable');
+    const picker = await get('/api/forms/form-1/sheets/picker');
+    assert.equal(picker.status, 401, 'picker route is reachable and hands out nothing signed out');
+    assert.equal((await picker.text()).includes('accessToken'), false);
+    const inspectCrossSite = await post('/api/forms/form-1/sheets/inspect', JSON.stringify({ spreadsheetId: 'x' }), 'application/json', { origin: 'https://evil.example' });
+    assert.equal(inspectCrossSite.status, 403, 'sheets mutations check the origin before anything else');
+    const inspectSameSite = await post('/api/forms/form-1/sheets/inspect', JSON.stringify({ spreadsheetId: 'x' }), 'application/json', sameOrigin);
+    assert.equal(inspectSameSite.status, 401, 'same-site inspect reaches the sheets router and fails closed signed out');
+    // Billing bodies are parsed in production wiring: malformed JSON is refused as a bad body,
+    // not handed to the router unparsed.
+    const billingBadBody = await post('/api/billing/checkout/subscription', '{', 'application/json', sameOrigin);
+    assert.equal(billingBadBody.status, 400, 'billing JSON body is parsed before the router');
+    const billingBigBody = await post('/api/billing/checkout/subscription', JSON.stringify({ plan: 'x'.repeat(70_000) }), 'application/json', sameOrigin);
+    assert.equal(billingBigBody.status, 413, 'billing JSON body has a size limit');
     assert.match(output, /Form creation: google and typeform enabled/);
     assert.match(output, /Form interpretation: not configured/);
     const connect = await post('/api/providers/google/connect');

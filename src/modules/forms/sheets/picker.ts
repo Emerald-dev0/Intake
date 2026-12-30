@@ -1,6 +1,9 @@
-// drive.file covers files the user picks with the Picker, so no new scope is needed.
-// The API key ships to the browser, so restrict it by HTTP referrer in the Cloud console or anyone
-// can spend the quota. Only a short-lived access token reaches the page, never the refresh token.
+// The Picker needs an OAuth token in the page, but Intake's Google grant merges forms.body with
+// drive.file (include_granted_scopes), so the server's access token is the whole grant, not
+// drive.file only. SEC-4: provider tokens never reach the browser. The chooser therefore stays off
+// until Daniel approves a separate drive.file-only grant (for example a browser token client with
+// its own consent, whose token the server never sees or stores). Creating a new spreadsheet does
+// not need the Picker and keeps working.
 
 // Loaded through the API Loader, not imported as a module.
 export const PICKER_SCRIPT_URL = 'https://apis.google.com/js/api.js';
@@ -51,21 +54,5 @@ export function readPickerConfig(env: NodeJS.ProcessEnv = process.env): PickerCo
   return { available: true, apiKey, appId: appId || null, problem: null };
 }
 
-// Never the whole environment or the OAuth client secret.
-export interface PickerPublicConfig {
-  apiKey: string;
-  appId: string | null;
-  tokenExpiresAt: string;
-  accessToken: string;
-}
-
-// The same drive.file grant the server holds, so no escalation. The refresh token stays on the server.
-export function publicPickerConfig(config: PickerConfig, token: { accessToken: string; expiresAt: string }): PickerPublicConfig {
-  if (!config.available || !config.apiKey) throw new Error('picker_unavailable');
-  return {
-    apiKey: config.apiKey,
-    appId: config.appId,
-    accessToken: token.accessToken,
-    tokenExpiresAt: token.expiresAt,
-  };
-}
+export const PICKER_DISABLED_PROBLEM =
+  'Choosing an existing spreadsheet is not available right now. Creating a new spreadsheet still works.';

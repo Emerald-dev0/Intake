@@ -119,3 +119,9 @@ There is production data, so migrations 001 to 049 stay exactly as they are and 
 - `billing_payment.userId` becomes nullable in the TypeScript types, to match the column.
 
 **Still your call:** merging `update_subscription` into `waitlist`, folding `user_entitlement` into `billing_subscription`, and taking `microsoft` out of the provider checks.
+
+## Migrations 051 to 053 (audit fixes, not applied to production yet)
+
+- `051_form_edit_drafts_typeform.sql` widens `form_edit_draft` so Typeform edit drafts can save, matching `form_draft`. Transactional constraint swap. The add takes a brief lock and scans the table to validate, so apply in a quiet window if drafts have piled up, and before or with the code that proposes Typeform edits.
+- `052_dev_proposal_operation_key.sql` adds a unique partial index on `dev_form (source_operation_key)` so one AI proposal makes one hosted form across processes, and drops the plain lookup index it covers. No-transaction, concurrent, safe to rerun. It fails if duplicate keys already exist; the header has the check query. Apply with or before the deploy that relies on it.
+- `053_credit_purchase_unique.sql` adds partial unique indexes so a credit pack grant and its refund reversal each land once in `credit_ledger`. No-transaction, concurrent, safe to rerun. It fails if duplicate grant rows already exist; the header has the check query.

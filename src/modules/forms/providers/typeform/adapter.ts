@@ -137,7 +137,7 @@ export function createTypeformProvider(deps: TypeformProviderDeps = {}): FormsPr
           log('form.edit.provider_failed', { requestId, userId, provider: 'typeform', operation: 'forms.update', formId: fresh.id, stage: 'reconcile', outcome: 'unknown' });
           throw new FormEditError({ code: 'provider_unavailable', message: 'Typeform did not confirm the update, and Intake could not read the form back to check. Do not retry this proposal; open the form in Typeform first.', outcome: 'unknown', retryable: false });
         }
-        const verdict = verifyTypeformEdit(fresh, recovered, compiled.expected, input.plan);
+        const verdict = verifyTypeformEdit(fresh, recovered, validation.expected);
         if (verdict.ok) {
           log('form.edit.completed', { requestId, userId, provider: 'typeform', formId: fresh.id, operationCount: input.plan.operations.length, recovered: true });
           return { current: typeformEditSnapshot(recovered), externalAccountId: connection.externalAccountId };
@@ -145,7 +145,7 @@ export function createTypeformProvider(deps: TypeformProviderDeps = {}): FormsPr
         throw typeformEditFailure(writeError, 'Typeform did not apply the proposal. Nothing was changed.');
       }
 
-      const verdict = verifyTypeformEdit(fresh, updated, compiled.expected, input.plan);
+      const verdict = verifyTypeformEdit(fresh, updated, validation.expected);
       if (!verdict.ok) {
         // A lost field is the failure this design prevents: block, never retry.
         if (verdict.reason === 'missing_fields' || verdict.reason === 'changed_fields') {

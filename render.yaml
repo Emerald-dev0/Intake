@@ -101,6 +101,14 @@ services:
         sync: false
       - key: GROQ_MODEL
         value: openai/gpt-oss-120b
+      # --- Billing (Bachs, optional until paid billing is switched on) -------
+      # Without both values checkout stays disabled and the webhook refuses
+      # every delivery. Paid billing also stays off in code for now.
+      # - key: BACHS_API_KEY
+      #   sync: false
+      # - key: BACHS_WEBHOOK_SECRET
+      #   sync: false
+      # BACHS_BASE_URL defaults to https://api.bachs.io; set only for a test endpoint.
       # --- Optional / deliberately unset ------------------------------------
       # MICROSOFT_OAUTH_CLIENT_ID / MICROSOFT_OAUTH_CLIENT_SECRET: connection only; Microsoft Forms
       # creation and editing are not implemented, so leave these unset unless a connection is wanted.

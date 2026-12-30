@@ -59,8 +59,12 @@ status map lives in `src/modules/forms/errors.ts` and `src/modules/forms/edit-ro
 the user cannot afford *before* the first model call, runs the work inside a model-call collector,
 charges once when (and only when) the operation produced a usable result, and records an
 `ai_operation` row for successes, failures and honest non-results alike. Idempotency comes from the
-client's `operationId` (validated server-side, otherwise generated), so a retried submission is never
-charged twice. Plans, prices, buckets and the ledger live in `src/modules/credits/README.md`.
+client's `operationId` (validated server-side, otherwise generated) bound to the user, the operation
+type and a hash of the request content: the ledger only ever sees that bound key, so reusing an
+operation id for different content, a different type or another account is a new operation and is
+charged as one, while an exact retry is never charged twice. A replay whose result prices
+differently from the original charge is withheld rather than given at the old price. Plans, prices,
+buckets and the ledger live in `src/modules/credits/README.md`.
 
 ## Rules
 

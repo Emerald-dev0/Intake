@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
 import { createPostgresDevStore } from '../src/modules/dev/store.ts';
+import { splitStatements } from '../db/statements.ts';
 
 /**
  * The developer store on a real PostgreSQL, across a deployment-order gap: migration 039 (the
@@ -53,4 +54,37 @@ test('once the column exists, a fresh store keeps the operation key', async () =
   assert.equal(created.sourceOperationKey, 'op_after');
   const remembered = (await store.listForms('dev_proj_before')).find(entry => entry.id === 'dev_form_after');
   assert.equal(remembered.sourceOperationKey, 'op_after');
+});
+
+test('migration 052 makes the source operation key unique, and form plus version land together', async () => {
+  // Applied the way the migration runner applies a no-transaction file: statement by statement.
+  for (const statement of splitStatements(await migration('052_dev_proposal_operation_key.sql'))) {
+    await db.query(statement);
+  }
+  const store = createPostgresDevStore(db);
+  const definition = {
+    fields: [{ id: 'name', type: 'short_text', label: 'Your name', description: null, required: true, options: [], placeholder: null }],
+    theme: { mode: 'system', primary: '#ff5a1f', background: '#ffffff', text: '#1a1b18', border: '#d8d4cc', fontFamily: null, radius: 8, transparentBackground: false },
+    submitLabel: 'Submit', successMessage: null,
+  };
+  const version = id => ({
+    id, formId: 'dev_form_proposed', version: 1, definition, state: 'draft', createdAt: AT, publishedAt: null,
+  });
+  const created = await store.createFormWithVersion(
+    form('dev_form_proposed', 'Proposed', 'proposed', 'dev_bound_key_1'), version('dev_version_proposed'),
+  );
+  assert.equal(created.sourceOperationKey, 'dev_bound_key_1');
+  assert.equal((await store.getFormBySourceOperationKey('dev_bound_key_1')).id, 'dev_form_proposed');
+  assert.deepEqual((await store.listVersions('dev_form_proposed')).map(entry => entry.definition.fields.length), [1],
+    'the questions are there with the form, not saved afterwards');
+
+  await assert.rejects(
+    store.createFormWithVersion(
+      form('dev_form_duplicate', 'Duplicate', 'duplicate', 'dev_bound_key_1'),
+      { ...version('dev_version_duplicate'), formId: 'dev_form_duplicate' },
+    ),
+    error => error.code === 'source_operation_key_conflict',
+    'a concurrent retry cannot insert a second form for the same proposal',
+  );
+  assert.equal(await store.getForm('dev_form_duplicate'), null, 'the duplicate form was not written');
 });

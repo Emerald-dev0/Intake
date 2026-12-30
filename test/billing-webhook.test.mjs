@@ -20,6 +20,7 @@ let billing;
 /** A provider that signs with the shared secret and maps events the way the Bachs adapter does. */
 const paymentProvider = {
   configured: true,
+  webhookConfigured: true,
   async createCheckoutSession(input) {
     return { id: `cs_${input.metadata.userId}`, url: `https://checkout.test/${input.metadata.userId}`, status: 'pending', provider: 'bachs' };
   },
@@ -103,9 +104,9 @@ test('the same delivery twice is one payment', async () => {
 });
 
 test('a renewal moves the period forward', async () => {
-  const response = await webhook(paid('evt_paid_2', 'subscription.renewed', 'txn_2', { periodStart: '2026-11-29T00:00:00.000Z', periodEnd: '2026-12-29T00:00:00.000Z' }));
+  const response = await webhook(paid('evt_paid_2', 'subscription.renewed', 'txn_2', { periodStart: '2027-11-29T00:00:00.000Z', periodEnd: '2027-12-29T00:00:00.000Z' }));
   assert.equal(response.status, 200);
-  assert.equal((await store.getSubscription('user_owner')).currentPeriodEnd.toISOString().slice(0, 10), '2026-12-29');
+  assert.equal((await store.getSubscription('user_owner')).currentPeriodEnd.toISOString().slice(0, 10), '2027-12-29');
 });
 
 test('a cancellation is recorded, and the plan survives until the period ends', async () => {

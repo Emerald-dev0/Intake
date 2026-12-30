@@ -1,6 +1,7 @@
-import type {
-  DevForm, DevFormVersion, DevNotifyPreference, DevProject, DevStore, DevSubmission, DevSubmissionPage,
-  DevSubmissionQuery, DevUsageDay, DevUsageDelta,
+import {
+  DevStoreConflictError,
+  type DevForm, type DevFormVersion, type DevNotifyPreference, type DevProject, type DevStore,
+  type DevSubmission, type DevSubmissionPage, type DevSubmissionQuery, type DevUsageDay, type DevUsageDelta,
 } from './contracts.ts';
 
 export interface MemoryDevStore extends DevStore {
@@ -17,6 +18,15 @@ export function createMemoryDevStore(): MemoryDevStore {
 
   // structuredClone keeps Dates as Dates. A JSON round trip turns them into strings.
   const copy = <T>(value: T): T => (value === undefined || value === null ? value : structuredClone(value));
+
+  const assertFormInsertable = (form: DevForm): void => {
+    if (form.sourceOperationKey && forms.some(entry => entry.sourceOperationKey === form.sourceOperationKey)) {
+      throw new DevStoreConflictError('source_operation_key_conflict');
+    }
+    if (forms.some(entry => entry.projectId === form.projectId && entry.slug === form.slug)) {
+      throw new DevStoreConflictError('slug_conflict');
+    }
+  };
 
   return {
     async listProjects(userId: string) {
@@ -59,8 +69,22 @@ export function createMemoryDevStore(): MemoryDevStore {
       return form ? copy(form) : null;
     },
 
+    async getFormBySourceOperationKey(sourceOperationKey: string) {
+      const form = forms.find(entry => entry.sourceOperationKey === sourceOperationKey);
+      return form ? copy(form) : null;
+    },
+
     async createForm(form: DevForm) {
+      assertFormInsertable(form);
       forms.push(copy(form));
+      return copy(form);
+    },
+
+    async createFormWithVersion(form: DevForm, version: DevFormVersion) {
+      // No awaits between the check and the writes, so concurrent retries cannot both insert.
+      assertFormInsertable(form);
+      forms.push(copy(form));
+      versions.push(copy(version));
       return copy(form);
     },
 

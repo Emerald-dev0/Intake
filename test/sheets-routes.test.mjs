@@ -50,9 +50,9 @@ async function withWorld(options, fn) {
       },
     },
     abuseLimiter: options.abuseLimiter,
+    env: { BETTER_AUTH_URL: 'http://localhost:5173' },
   };
   const app = express();
-  app.use(express.json());
   app.use('/api/forms', createSheetsRouter(deps));
   const server = createServer(app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -61,8 +61,8 @@ async function withWorld(options, fn) {
     await fn({
       store, sheets, calls,
       get: (path = SHEETS_PATH) => fetch(`${base}${path}`),
-      post: (path = SHEETS_PATH) => fetch(`${base}${path}`, { method: 'POST' }),
-      del: (path = SHEETS_PATH) => fetch(`${base}${path}`, { method: 'DELETE' }),
+      post: (path = SHEETS_PATH) => fetch(`${base}${path}`, { method: 'POST', headers: { origin: 'http://localhost:5173' } }),
+      del: (path = SHEETS_PATH) => fetch(`${base}${path}`, { method: 'DELETE', headers: { origin: 'http://localhost:5173' } }),
     });
   } finally {
     await new Promise(resolve => server.close(resolve));

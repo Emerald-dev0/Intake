@@ -27,6 +27,8 @@ export function createBillingRuntime(options: BillingRuntimeOptions): BillingRun
 
   const config = readBachsConfig(env);
 
+  // Without Bachs configured the memory provider simulates checkout locally,
+  // but it never verifies webhooks, so the webhook route fails closed.
   const provider: PaymentProvider = config.configured
     ? createBachsAdapter(config)
     : createMemoryPaymentProvider();

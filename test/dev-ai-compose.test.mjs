@@ -72,7 +72,7 @@ async function listen(model) {
       const id = req.headers['x-test-user'];
       return id ? { id: String(id), email: `${String(id)}@example.com`, name: 'Test' } : null;
     },
-    compose: { runner: createAiOperationRunner({ credits }), model },
+    compose: { runner: createAiOperationRunner({ credits, now: () => new Date('2026-10-29T00:00:00.000Z') }), model },
   }));
   const listener = await new Promise(resolve => { const running = app.listen(0, '127.0.0.1', () => resolve(running)); });
   return { listener, url: `http://127.0.0.1:${listener.address().port}/api/dev` };
@@ -162,8 +162,11 @@ test('the same proposal twice is one form and one charge', async () => {
   assert.equal(second.body.form.form.id, first.body.form.form.id, 'the retry lands on the same form');
   assert.equal(second.body.cost.status, 'already_charged');
   assert.equal(second.body.cost.credits, PRICE);
-  const matching = (await service.listForms('user_owner', projectId)).filter(form => form.sourceOperationKey === 'retry_test_operation_key');
+  const matching = (await service.listForms('user_owner', projectId))
+    .filter(form => form.sourceOperationKey === first.body.form.form.sourceOperationKey);
   assert.equal(matching.length, 1, 'there is one form, not two');
+  assert.notEqual(first.body.form.form.sourceOperationKey, 'retry_test_operation_key',
+    'the stored key is bound to the account, project and request, not the raw client key');
 });
 
 test('somebody else\'s project is not found, and no model is called', async () => {
@@ -205,4 +208,95 @@ test('the starter templates are unique short sentences, and none asks for a pass
     assert.ok(template.prompt.length <= 300, template.id);
     assert.doesNotMatch(template.prompt, /password/i, template.id);
   }
+});
+
+test('a one-credit user is refused before the model runs and no form is written', async () => {
+  const userId = 'user_one_credit';
+  const project = await service.createProject(userId, { name: 'One credit app' });
+  await credits.charge({ userId, operationType: 'form_create', operationKey: 'drain_one_credit_user', cost: 19 });
+  modelCalls = [];
+  const response = await propose(
+    { request: 'a sign-up form', operationId: 'one_credit_proposal_key' },
+    { userId, projectId: project.id },
+  );
+  assert.equal(response.status, 402);
+  assert.equal(modelCalls.length, 0, 'the cheapest proposal costs more than one credit');
+  assert.equal((await service.listForms(userId, project.id)).length, 0);
+});
+
+test('when the actual cost exceeds the balance, no form is kept', async () => {
+  const userId = 'user_short_balance';
+  const project = await service.createProject(userId, { name: 'Short balance app' });
+  await credits.charge({ userId, operationType: 'form_create', operationKey: 'drain_short_balance_user', cost: 17 });
+  const bigModel = {
+    async propose() {
+      return {
+        ...READY_PROPOSAL,
+        title: 'Long application',
+        fields: Array.from({ length: 20 }, (_, index) => ({
+          label: `Question ${index + 1}`, description: '', type: 'short_text', required: true, options: [],
+        })),
+      };
+    },
+  };
+  await withModel(bigModel, async url => {
+    const response = await propose(
+      { request: 'a very long application form', operationId: 'short_balance_proposal_key' },
+      { url, userId, projectId: project.id },
+    );
+    assert.equal(response.status, 402, 'twenty questions cost more than the three credits left');
+  });
+  assert.equal((await service.listForms(userId, project.id)).length, 0, 'an unpaid form is not persisted');
+  assert.equal((await credits.balance(userId)).dailyRemaining, 3, 'nothing was charged');
+});
+
+test('concurrent retries of one proposal make one form and one charge', async () => {
+  const userId = 'user_concurrent_retry';
+  const project = await service.createProject(userId, { name: 'Concurrent app' });
+  const body = { request: 'a form that gets retried at once', operationId: 'concurrent_retry_key' };
+  modelCalls = [];
+  const [first, second] = await Promise.all([
+    propose(body, { userId, projectId: project.id }),
+    propose(body, { userId, projectId: project.id }),
+  ]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 201]);
+  assert.equal(first.body.form.form.id, second.body.form.form.id, 'both retries land on the same form');
+  assert.equal(first.body.form.draftVersion.definition.fields.length, 3);
+  assert.equal(second.body.form.draftVersion.definition.fields.length, 3);
+  assert.equal((await service.listForms(userId, project.id)).length, 1, 'one form, not two');
+  assert.equal((await credits.balance(userId)).dailyRemaining, 20 - PRICE, 'one charge, not two and not zero');
+  assert.equal(modelCalls.length, 1, 'the second retry does not burn another model call');
+});
+
+test('the same operation key with a different request is a new paid proposal', async () => {
+  const userId = 'user_key_reuse';
+  const project = await service.createProject(userId, { name: 'Key reuse app' });
+  const first = await propose(
+    { request: 'a sign-up form', operationId: 'reused_proposal_key' },
+    { userId, projectId: project.id },
+  );
+  const second = await propose(
+    { request: 'a completely different survey', operationId: 'reused_proposal_key' },
+    { userId, projectId: project.id },
+  );
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.notEqual(second.body.form.form.id, first.body.form.form.id);
+  assert.equal(second.body.cost.status, 'charged', 'different content is not free');
+  assert.equal((await service.listForms(userId, project.id)).length, 2);
+  assert.equal((await credits.balance(userId)).dailyRemaining, 20 - 2 * PRICE);
+});
+
+test('the same operation key in another project is a new paid proposal', async () => {
+  const userId = 'user_key_other_project';
+  const firstProject = await service.createProject(userId, { name: 'First project app' });
+  const secondProject = await service.createProject(userId, { name: 'Second project app' });
+  const body = { request: 'a sign-up form', operationId: 'shared_proposal_key' };
+  const first = await propose(body, { userId, projectId: firstProject.id });
+  const second = await propose(body, { userId, projectId: secondProject.id });
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.notEqual(second.body.form.form.id, first.body.form.form.id);
+  assert.equal(second.body.cost.status, 'charged', 'a form in another project is not free');
+  assert.equal((await credits.balance(userId)).dailyRemaining, 20 - 2 * PRICE);
 });

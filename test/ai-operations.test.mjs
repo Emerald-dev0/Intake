@@ -46,6 +46,7 @@ function creationRun(operations, overrides = {}) {
     userId: 'user-a',
     operationType: 'form_create',
     operationKey: overrides.key ?? 'operation-key-0001',
+    requestHash: overrides.requestHash ?? 'a'.repeat(64),
     execute: async () => {
       const result = assessInterpretation(overrides.raw ?? ready(6));
       return result.status === 'ready'
@@ -59,7 +60,7 @@ test('a usable result is charged exactly once, even when the operation makes sev
   const { operations, credits, store } = boot();
   const interpret = interpreterReturning(6, 300);
   const outcome = await operations.run({
-    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-0002',
+    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-0002', requestHash: 'b'.repeat(64),
     execute: async () => {
       await interpret('first attempt');
       const result = assessInterpretation(await interpret('retry of the same operation'));
@@ -95,7 +96,7 @@ test('provider failures, invalid output and no-result outcomes cost nothing', as
   assert.equal((await credits.balance('user-a')).dailyRemaining, 20, 'a failed operation is never charged');
 
   const clarification = await operations.run({
-    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-clarify',
+    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-clarify', requestHash: 'c'.repeat(64),
     execute: async () => ({ kind: 'no_result', value: assessInterpretation(clarify('Which options?')) }),
   });
   assert.equal(clarification.ok, true);
@@ -105,8 +106,9 @@ test('provider failures, invalid output and no-result outcomes cost nothing', as
   const usage = await store.ledger('user-a');
   assert.equal(usage.filter(entry => entry.entryType === 'ai_consumption').length, 0);
   const rows = await store.usage('user-a');
-  assert.deepEqual(rows.map(row => [row.operationKey, row.outcome, row.errorCategory, row.creditCost]).sort(),
-    [['operation-key-clarify', 'no_result', null, 0], ['operation-key-fail', 'failed', 'model_unavailable', 0]]);
+  assert.deepEqual(rows.map(row => [row.outcome, row.errorCategory, row.creditCost]).sort(),
+    [['failed', 'model_unavailable', 0], ['no_result', null, 0]]);
+  assert.equal(new Set(rows.map(row => row.operationKey)).size, 2, 'each bound operation keeps its own usage row');
 });
 
 test('a user who cannot afford the cheapest operation is told before any model call is made', async () => {
@@ -114,7 +116,7 @@ test('a user who cannot afford the cheapest operation is told before any model c
   await credits.charge({ userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-drain', cost: 20 });
   let calls = 0;
   const outcome = await operations.run({
-    userId: 'user-a', operationType: 'form_edit', operationKey: 'operation-key-broke',
+    userId: 'user-a', operationType: 'form_edit', operationKey: 'operation-key-broke', requestHash: 'd'.repeat(64),
     execute: async () => { calls += 1; return { kind: 'usable', value: {}, cost: 1 }; },
   });
   assert.equal(calls, 0, 'the model is not called for an operation the user cannot afford');
@@ -129,7 +131,7 @@ test('a charge that cannot be applied withholds the result instead of giving it 
   const operations = createAiOperationRunner({ credits, now: () => NOW });
   let calls = 0;
   const outcome = await operations.run({
-    userId: 'user-race', operationType: 'form_create', operationKey: 'operation-key-race',
+    userId: 'user-race', operationType: 'form_create', operationKey: 'operation-key-race', requestHash: 'e'.repeat(64),
     execute: async () => {
       calls += 1;
       await credits.charge({ userId: 'user-race', operationType: 'form_create', operationKey: 'operation-key-other', cost: 20 });
@@ -146,7 +148,7 @@ test('usage rows carry tokens and latency internally while the public balance ex
   const { operations, credits, store } = boot();
   const interpret = interpreterReturning(6, 100);
   await operations.run({
-    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-usage',
+    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-usage', requestHash: 'f'.repeat(64),
     execute: async () => {
       const result = assessInterpretation(await interpret('x'));
       return { kind: 'usable', value: result, cost: 2 };
@@ -168,7 +170,7 @@ test('each logical operation has its own model-call scope, and scopes do not lea
   await runWithModelCallCollector(outer, async () => {
     await interpret('outside before');
     await operations.run({
-      userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-scope',
+      userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-scope', requestHash: '1'.repeat(64),
       execute: async () => ({ kind: 'usable', value: assessInterpretation(await interpret('inside the operation')), cost: 2 }),
     });
     await interpret('outside after');
@@ -178,3 +180,74 @@ test('each logical operation has its own model-call scope, and scopes do not lea
   assert.deepEqual(usage.map(row => [row.operationType, row.totalTokens, row.creditCost]), [['form_create', 10, 2]], 'the operation records only its own call');
 });
 
+
+test('reusing a charged key for different content charges again instead of returning a free result', async () => {
+  const { operations, credits } = boot();
+  const first = await operations.run(creationRun(operations));
+  const second = await operations.run(creationRun(operations, { requestHash: '9'.repeat(64) }));
+  assert.equal(first.charge.status, 'charged');
+  assert.equal(second.ok, true);
+  assert.equal(second.charge.status, 'charged', 'different content is a new paid operation');
+  assert.equal((await credits.balance('user-a')).dailyRemaining, 16);
+});
+
+test('reusing a charged key for a different operation type charges again', async () => {
+  const { operations, credits } = boot();
+  await operations.run(creationRun(operations));
+  const second = await operations.run({
+    userId: 'user-a', operationType: 'form_edit', operationKey: 'operation-key-0001', requestHash: 'a'.repeat(64),
+    execute: async () => ({ kind: 'usable', value: { edited: true }, cost: 2 }),
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.charge.status, 'charged');
+  assert.equal((await credits.balance('user-a')).dailyRemaining, 16);
+});
+
+test('another user reusing the same key and content pays from their own balance', async () => {
+  const { operations, credits } = boot();
+  await operations.run(creationRun(operations));
+  const second = await operations.run({ ...creationRun(operations), userId: 'user-b' });
+  assert.equal(second.ok, true);
+  assert.equal(second.charge.status, 'charged');
+  assert.equal((await credits.balance('user-a')).dailyRemaining, 18);
+  assert.equal((await credits.balance('user-b')).dailyRemaining, 18);
+});
+
+test('a replay whose cost differs from the original charge is withheld, not given at the old price', async () => {
+  const { operations, credits } = boot();
+  const first = await operations.run(creationRun(operations));
+  assert.equal(first.charge.cost, 2);
+  const second = await operations.run({
+    ...creationRun(operations),
+    execute: async () => ({ kind: 'usable', value: { bigger: true }, cost: 3 }),
+  });
+  assert.equal(second.ok, false);
+  assert.equal(second.error.code, 'operation_key_conflict');
+  assert.equal((await credits.balance('user-a')).dailyRemaining, 18, 'no second charge and no free bigger result');
+});
+
+test('the affordability pre-check uses the minimum cost, before any model call', async () => {
+  const { operations, credits } = boot();
+  await credits.charge({ userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-drain-19', cost: 19 });
+  let calls = 0;
+  const outcome = await operations.run({
+    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-min-cost', requestHash: '2'.repeat(64), minimumCost: 2,
+    execute: async () => { calls += 1; return { kind: 'usable', value: {}, cost: 2 }; },
+  });
+  assert.equal(calls, 0, 'one credit cannot buy a two-credit operation, so the model is not called');
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.error.code, 'insufficient_credits');
+});
+
+test('a run without a request hash fails closed without executing or charging', async () => {
+  const { operations, credits } = boot();
+  let calls = 0;
+  const outcome = await operations.run({
+    userId: 'user-a', operationType: 'form_create', operationKey: 'operation-key-no-hash',
+    execute: async () => { calls += 1; return { kind: 'usable', value: {}, cost: 2 }; },
+  });
+  assert.equal(calls, 0);
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.error.code, 'operation_key_conflict');
+  assert.equal((await credits.balance('user-a')).dailyRemaining, 20);
+});

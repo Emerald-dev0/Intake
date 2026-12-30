@@ -4,7 +4,7 @@ import {
   describeFailure, parseFormFailure,
   type CreateFormResult, type FormFailure, type FormStage, type PublicFormSummary,
 } from '../../shared/forms.ts';
-import { parseConfirmedResponse, parseDraftLoad, parseInterpretResponse, parseDraftList, type PublicDraft } from '../lib/drafts.ts';
+import { parseConfirmedResponse, parseDraftLoad, parseInterpretResponse, parseDraftList, parsePublicDraft, type PublicDraft } from '../lib/drafts.ts';
 import {
   FORM_PROVIDERS, FORM_PROVIDER_ACCOUNTS, FORM_PROVIDER_LABELS, formProviderLabel, isFormProvider,
   type FormProvider, type PublicProvider,
@@ -17,7 +17,7 @@ import { useCredits } from './hooks/useCredits.tsx';
 import { createOperationTracker } from '../lib/operation-id.ts';
 import { insufficientCreditsMessage, isInsufficientCredits, type PublicOperationCost } from '../../shared/credits.ts';
 import { CreditCostPreview, OperationCostReceipt } from './components/CreditCostPreview.tsx';
-import { DraftEditor } from './components/DraftEditor.tsx';
+import { DraftEditor, editorProblems, type EditorSaveState } from './components/DraftEditor.tsx';
 import { LogoMark } from '../components/LogoMark.tsx';
 import { Preview } from './components/Preview.tsx';
 import type { FormSpecification } from '../../shared/specification.ts';
@@ -63,6 +63,19 @@ const TYPE_LABEL: Record<string, string> = {
   short_text: 'Short answer', long_text: 'Paragraph', email: 'Email · short answer',
   multiple_choice: 'Multiple choice', dropdown: 'Dropdown', checkboxes: 'Checkboxes',
 };
+const EDITOR_SAVE_DELAY_MS = 700;
+function sameSpecification(a: FormSpecification | null, b: FormSpecification | null): boolean {
+  return a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b);
+}
+function editorSaveErrorMessage(code: string): string {
+  if (code === 'draft_conflict') {
+    return 'This draft changed somewhere else, so we could not save your edits here. Your edits are still on this page. Copy anything you need, then reload the draft before creating.';
+  }
+  if (code === 'validation_failed') {
+    return 'Some of these changes cannot be saved yet. Check the questions marked in the editor, then save again.';
+  }
+  return 'We could not save your changes. Your edits are still here. Please try saving again.';
+}
 
 function savedId(): string | null {
   try { return sessionStorage.getItem(STORAGE_KEY); } catch { return null; }
@@ -172,10 +185,31 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
     typeof locationState?.initialRecordId === 'string' ? locationState.initialRecordId : undefined
   );
   const [editMode, setEditMode] = useState<'review' | 'edit' | 'preview'>('review');
+  // Manual editing works on a local copy. `savedSpec` is the last copy the server confirmed,
+  // so anything that differs from it is unsaved and must never be created or left behind quietly.
+  const [editorSpec, setEditorSpec] = useState<FormSpecification | null>(null);
+  const [savedSpec, setSavedSpec] = useState<FormSpecification | null>(null);
+  const [editorSaving, setEditorSaving] = useState(false);
+  const [editorSaveError, setEditorSaveError] = useState<string | null>(null);
+  const [editorNotice, setEditorNotice] = useState<string | null>(null);
+  const editorSpecRef = useRef<FormSpecification | null>(null);
+  const savedSpecRef = useRef<FormSpecification | null>(null);
+  const draftRef = useRef<PublicDraft | null>(null);
+  const editorSaveRef = useRef<Promise<boolean> | null>(null);
+  const editorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recent = useRecentForms();
   const drafts = useDrafts();
   const alive = useAlive();
   const credits = useCredits();
+  useEffect(() => { draftRef.current = draft; }, [draft]);
+  // Save a short pause after typing stops. Unfinished edits wait here instead of being sent.
+  useEffect(() => {
+    if (editMode !== 'edit' || !editorSpec || !savedSpec) return;
+    if (sameSpecification(editorSpec, savedSpec) || editorProblems(editorSpec).length > 0) return;
+    const timer = setTimeout(() => { void saveEditor(); }, EDITOR_SAVE_DELAY_MS);
+    editorTimerRef.current = timer;
+    return () => { clearTimeout(timer); if (editorTimerRef.current === timer) editorTimerRef.current = null; };
+  }, [editMode, editorSpec, savedSpec]);
   function pushEntry(entry: ThreadEntryInput) {
     const id = threadSeq.current++;
     setThread(previous => [...previous, { ...entry, id } as ThreadEntry]);
@@ -213,6 +247,8 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
       const parsed = parseDraftLoad(response.status, await response.json().catch(() => null));
       if (!alive.current) return;
       if ('draft' in parsed) {
+        closeEditor();
+        setEditMode('review');
         setDraft(parsed.draft);
         setProvider(parsed.draft.provider);
         setResult(parsed.draft.result);
@@ -224,6 +260,7 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
           if (parsed.draft.result) pushEntry({ role: 'intake', kind: 'result', result: parsed.draft.result });
         }
       } else if (parsed.failure.code === 'draft_not_found') {
+        closeEditor();
         remember(null);
         setDraftId(null);
         setDraft(null);
@@ -252,18 +289,20 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
   }, [location.key]);
 
   async function interpret(mode: 'new' | 'revise', request: string, clarification?: string): Promise<boolean> {
-    if (busyRef.current || (mode === 'revise' && (!draft || draft.status !== 'ready'))) return true;
+    // A manual save may have just moved the draft on, so revise the newest version we know.
+    const current = draftRef.current?.id === draft?.id ? draftRef.current : draft;
+    if (busyRef.current || (mode === 'revise' && (!current || current.status !== 'ready'))) return true;
     busyRef.current = true;
     setBusy(mode === 'new' ? 'interpreting' : 'revising');
     setFailure(null);
     setUnsupported('');
     setOperationCost(null);
-    const signature = [mode, mode === 'revise' ? `${draft?.id ?? ''}:${draft?.version ?? ''}` : '', request, clarification ?? ''].join('|');
+    const signature = [mode, mode === 'revise' ? `${current?.id ?? ''}:${current?.version ?? ''}` : '', request, clarification ?? ''].join('|');
     const operationId = operations.id(signature);
     try {
       const { status, body } = await post(mode === 'new' ? '/api/forms/interpret' : '/api/forms/revise',
         mode === 'new' ? { provider: activeProvider, request, operationId, ...(clarification ? { clarification } : {}) }
-          : { draftId: draft!.id, version: draft!.version, request, operationId, ...(clarification ? { clarification } : {}) },
+          : { draftId: current!.id, version: current!.version, request, operationId, ...(clarification ? { clarification } : {}) },
         { retry: true, onWake: () => { if (alive.current) setWaking(true); } });
       if (!alive.current) return true;
       operations.settle();
@@ -271,6 +310,8 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
       const parsed = parseInterpretResponse(status, body);
       setOperationCost(parsed.status === 'error' ? null : parsed.operationCost ?? null);
       if (parsed.status === 'ready') {
+        closeEditor();
+        setEditMode('review');
         setDraft(parsed.draft);
         setDraftId(parsed.draft.id);
         remember(parsed.draft.id);
@@ -334,7 +375,7 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
     setPrompt('');
     restorePrompt(text, interpret(pending.mode, pending.request, combined));
   }
-  function submitComposer(event: FormEvent<HTMLFormElement>) {
+  async function submitComposer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = prompt.trim();
     if (!text || busy !== null) return;
@@ -343,26 +384,50 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
       reset();
       submitDescription(text);
     }
-    else if (draft && draft.status === 'ready') submitRevision(text);
+    else if (draft && draft.status === 'ready') {
+      // Revising works on the saved draft, so manual edits go first or the revision waits.
+      if (editorSpecRef.current && !editorIsSaved()) {
+        const problems = editorProblems(editorSpecRef.current);
+        if (problems.length > 0) { setEditorNotice(problems[0]); return; }
+        if (!await saveEditor()) {
+          setEditorNotice('Your latest edits are not saved yet, so this change was not sent. Save them first, then try again.');
+          return;
+        }
+      }
+      submitRevision(text);
+    }
     else submitDescription(text);
   }
 
   async function confirm() {
     if (busyRef.current || !draft || draft.status !== 'ready') return;
     busyRef.current = true;
-    setBusy('creating');
-    setFailure(null);
-    setResult(null);
     try {
-      const { status, body } = await post('/api/forms/confirm', { draftId: draft.id, version: draft.version, confirm: true },
+      // Never create the older saved draft while manual edits are unfinished or unsaved.
+      if (editorSpecRef.current && !editorIsSaved()) {
+        const problems = editorProblems(editorSpecRef.current);
+        if (problems.length > 0) { setEditorNotice(problems[0]); return; }
+        if (!await saveEditor() || !editorIsSaved()) {
+          setEditorNotice('Your latest edits are not saved yet, so nothing was created. Save them first, then create your form.');
+          return;
+        }
+      }
+      const current = draftRef.current?.id === draft.id ? draftRef.current : draft;
+      if (!current || current.status !== 'ready') return;
+      setBusy('creating');
+      setFailure(null);
+      setResult(null);
+      const { status, body } = await post('/api/forms/confirm', { draftId: current.id, version: current.version, confirm: true },
         { onWake: () => { if (alive.current) setWaking(true); } });
       if (!alive.current) return;
       const parsed = parseConfirmedResponse(status, body);
       setResult(parsed.result);
       pushEntry({ role: 'intake', kind: 'result', result: parsed.result });
+      if (parsed.draft && parsed.draft.status !== 'ready') closeEditor();
       if (parsed.draft) setDraft(parsed.draft);
       else if (parsed.result.ok || !['not_created'].includes(parsed.result.failure.outcome ?? 'unknown')) {
         // No readable status: fail closed until a GET confirms the draft is still ready.
+        closeEditor();
         setDraft(previous => previous && { ...previous, status: 'creating' });
       }
       if (parsed.result.ok || (!parsed.result.ok && parsed.result.failure.outcome !== 'not_created')) void recent.load();
@@ -372,6 +437,7 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
         const failure = networkFailure(activeProvider);
         setResult({ ok: false, failure });
         pushEntry({ role: 'intake', kind: 'result', result: { ok: false, failure } });
+        closeEditor();
         setDraft(previous => previous && { ...previous, status: 'creating' });
         void recent.load();
       }
@@ -407,41 +473,133 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
     }
   }
 
-  async function updateDraft(spec: FormSpecification) {
-    if (busyRef.current || !draft || draft.status !== 'ready') return;
-    busyRef.current = true;
-    setBusy('revising');
-    setFailure(null);
-    try {
-      const response = await fetch(`/api/forms/draft/${encodeURIComponent(draft.id)}`, {
-        method: 'PATCH',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify({ version: draft.version, specification: spec, assumptions: draft.assumptions, warnings: draft.warnings }),
-      });
-      if (!alive.current) return;
-      if (!response.ok) {
-        const rejected = parseFormFailure(response.status, await response.json().catch(() => null));
-        setFailure(rejected);
-        return;
-      }
-      const data = await response.json();
-      if (data.draft) {
-        setDraft(data.draft);
-        setDraftId(data.draft.id);
-        remember(data.draft.id);
-        setEditMode('review');
-      }
-    } catch {
-      if (alive.current) setFailure({ error: 'Could not save your changes. Please try again.', code: 'storage_unavailable', requestId: '', outcome: 'not_created' });
-    } finally {
-      busyRef.current = false;
-      if (alive.current) { setBusy(null); setWaking(false); }
-    }
+  function editorIsSaved(): boolean {
+    return sameSpecification(editorSpecRef.current, savedSpecRef.current);
   }
 
+  function openEditor() {
+    const current = draftRef.current?.id === draft?.id ? draftRef.current : draft;
+    if (!current || current.status !== 'ready') return;
+    const local = structuredClone(current.specification);
+    const saved = structuredClone(current.specification);
+    editorSpecRef.current = local;
+    savedSpecRef.current = saved;
+    setEditorSpec(local);
+    setSavedSpec(saved);
+    setEditorSaveError(null);
+    setEditorNotice(null);
+    setEditMode('edit');
+  }
+
+  function closeEditor() {
+    if (editorTimerRef.current) clearTimeout(editorTimerRef.current);
+    editorTimerRef.current = null;
+    editorSpecRef.current = null;
+    savedSpecRef.current = null;
+    setEditorSpec(null);
+    setSavedSpec(null);
+    setEditorSaveError(null);
+    setEditorNotice(null);
+  }
+
+  function changeEditor(spec: FormSpecification) {
+    editorSpecRef.current = spec;
+    setEditorSpec(spec);
+    setEditorSaveError(null);
+    setEditorNotice(null);
+  }
+
+  async function leaveEditor() {
+    if (editorSpecRef.current && !editorIsSaved()) {
+      const problems = editorProblems(editorSpecRef.current);
+      if (problems.length > 0) { setEditorNotice(problems[0]); return; }
+      if (!await saveEditor() || !editorIsSaved()) {
+        setEditorNotice('Your latest edits are not saved yet, so we kept the editor open. Save them first, then head back.');
+        return;
+      }
+    }
+    closeEditor();
+    setEditMode('review');
+  }
+
+  // Saves run one at a time. Typing during a save changes the local copy, and the loop
+  // saves that newer copy next with the version the previous save returned.
+  function saveEditor(): Promise<boolean> {
+    if (editorTimerRef.current) clearTimeout(editorTimerRef.current);
+    editorTimerRef.current = null;
+    const running = editorSaveRef.current;
+    if (running) {
+      return running.then(ok => ok && editorIsSaved() ? true : editorSpecRef.current ? saveEditor() : ok);
+    }
+    const promise = runEditorSave();
+    editorSaveRef.current = promise;
+    void promise.finally(() => { if (editorSaveRef.current === promise) editorSaveRef.current = null; });
+    return promise;
+  }
+
+  async function runEditorSave(): Promise<boolean> {
+    if (!editorSpecRef.current) return true;
+    setEditorSaving(true);
+    try {
+      while (editorSpecRef.current && !editorIsSaved()) {
+        const local = editorSpecRef.current;
+        const problems = editorProblems(local);
+        if (problems.length > 0) { setEditorNotice(problems[0]); return false; }
+        const current = draftRef.current;
+        if (!current || current.status !== 'ready') {
+          setEditorSaveError('We could not save your changes. Your edits are still here. Please try saving again.');
+          return false;
+        }
+        const snapshot = structuredClone(local);
+        let response: Response;
+        try {
+          response = await fetch(`/api/forms/draft/${encodeURIComponent(current.id)}`, {
+            method: 'PATCH',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { accept: 'application/json', 'content-type': 'application/json' },
+            body: JSON.stringify({ version: current.version, specification: snapshot, assumptions: current.assumptions, warnings: current.warnings }),
+          });
+        } catch {
+          if (alive.current) setEditorSaveError(editorSaveErrorMessage('storage_unavailable'));
+          return false;
+        }
+        if (!alive.current) return false;
+        if (!response.ok) {
+          const rejected = parseFormFailure(response.status, await response.json().catch(() => null));
+          if (alive.current) setEditorSaveError(editorSaveErrorMessage(rejected.code));
+          return false;
+        }
+        const data = await response.json().catch(() => null) as { draft?: unknown } | null;
+        // The editor may have closed or another draft may have opened while this saved.
+        // The server has the edits either way; do not pull the old draft back on screen.
+        if (!editorSpecRef.current || draftRef.current?.id !== current.id) return true;
+        const updated = parsePublicDraft(data?.draft);
+        if (!updated || updated.id !== current.id) {
+          setEditorSaveError('We could not confirm that your changes saved. Your edits are still here. Check the draft before creating your form.');
+          return false;
+        }
+        draftRef.current = updated;
+        savedSpecRef.current = snapshot;
+        setSavedSpec(snapshot);
+        setDraft(updated);
+        setDraftId(updated.id);
+        remember(updated.id);
+        setEditorSaveError(null);
+        // The proposal in the thread is this same draft at its new version, not a superseded one.
+        setThread(previous => previous.map(entry =>
+          entry.role === 'intake' && entry.kind === 'proposal' && entry.draftId === updated.id && entry.version === current.version
+            ? { ...entry, version: updated.version, title: updated.specification.title, questions: updated.specification.questions.length }
+            : entry));
+      }
+      return editorIsSaved();
+    } finally {
+      if (alive.current) setEditorSaving(false);
+    }
+  }
   function reset() {
+    closeEditor();
+    setEditMode('review');
     setWaking(false);
     remember(null);
     setDraftId(null);
@@ -491,6 +649,8 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
     : draft && draft.status === 'ready'
       ? `Anything you send now revises this draft. Nothing reaches ${providerName} until you create.`
       : 'A clear first draft is enough. You can make changes before anything is created.';
+  const editorDirty = editorSpec !== null && !sameSpecification(editorSpec, savedSpec);
+  const editorSaveState: EditorSaveState = editorSaving ? 'saving' : editorSaveError ? 'error' : editorDirty ? 'unsaved' : 'saved';
   function fromPerson(entry: { id: number }, body: React.ReactNode, wide = false) {
     return <div key={entry.id} className={`msg-row msg-row--user${wide ? ' msg-row--wide' : ''}`}>
       <div className={`msg msg-user${wide ? ' msg-wide' : ''}`}>{body}</div>
@@ -526,21 +686,31 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
 
     if (editMode === 'edit') {
       return fromIntake(entry, <>
-        <DraftEditor draft={draft.specification} onUpdate={updateDraft} onCancel={() => setEditMode('review')} disabled={busy !== null} />
+        <DraftEditor
+          spec={editorSpec ?? draft.specification}
+          saveState={editorSaveState}
+          saveError={editorSaveError}
+          onChange={changeEditor}
+          onSave={() => void saveEditor()}
+          onCancel={() => void leaveEditor()}
+          disabled={busy !== null}
+        />
+        {editorNotice && <p className="forms-help" role="alert">{editorNotice}</p>}
         <div className="draft-review-actions">
-          <button type="button" className="btn btn-accent" onClick={() => void confirm()} disabled={busy !== null}>{busy === 'creating' ? 'Creating your form…' : 'Create form →'}</button>
-          <button type="button" className="draft-cancel" onClick={() => void cancel()} disabled={busy !== null}>{busy === 'cancelling' ? 'Discarding…' : 'Cancel'}</button>
+          <button type="button" className="btn btn-accent" onClick={() => void confirm()} disabled={busy !== null || editorSaving}>{busy === 'creating' ? 'Creating your form…' : 'Create form →'}</button>
+          <button type="button" className="draft-cancel" onClick={() => void cancel()} disabled={busy !== null || editorSaving}>{busy === 'cancelling' ? 'Discarding…' : 'Cancel'}</button>
         </div>
-        <p className="forms-help">Nothing has been sent to {providerName} yet. Creating requires your confirmation.</p>
+        <p className="forms-help">Nothing has been sent to {providerName} yet. Creating requires your confirmation, and your latest edits are saved first.</p>
       </>, true);
     }
 
     if (editMode === 'preview') {
       return fromIntake(entry, <>
-        <Preview spec={draft.specification} onClose={() => setEditMode('review')} onEdit={() => setEditMode('edit')} />
+        <Preview spec={draft.specification} onClose={() => setEditMode('review')} onEdit={openEditor} />
+        {editorNotice && <p className="forms-help" role="alert">{editorNotice}</p>}
         <div className="draft-review-actions">
-          <button type="button" className="btn btn-accent" onClick={() => void confirm()} disabled={busy !== null}>{busy === 'creating' ? 'Creating your form…' : 'Create form →'}</button>
-          <button type="button" className="draft-cancel" onClick={() => void cancel()} disabled={busy !== null}>{busy === 'cancelling' ? 'Discarding…' : 'Cancel'}</button>
+          <button type="button" className="btn btn-accent" onClick={() => void confirm()} disabled={busy !== null || editorSaving}>{busy === 'creating' ? 'Creating your form…' : 'Create form →'}</button>
+          <button type="button" className="draft-cancel" onClick={() => void cancel()} disabled={busy !== null || editorSaving}>{busy === 'cancelling' ? 'Discarding…' : 'Cancel'}</button>
         </div>
         <p className="forms-help">Nothing has been sent to {providerName} yet. Creating requires your confirmation.</p>
       </>, true);
@@ -548,9 +718,10 @@ export function Forms({ providers, reloadProviders, newChatNonce = 0, mode = 'cr
 
     return fromIntake(entry, <>
       <Review draft={draft} operationCost={operationCost} />
+      {editorNotice && <p className="forms-help" role="alert">{editorNotice}</p>}
       <div className="draft-review-actions">
-        <button type="button" className="btn btn-accent" onClick={() => void confirm()} disabled={busy !== null}>{busy === 'creating' ? 'Creating your form…' : 'Create form →'}</button>
-        <button type="button" className="btn btn-ghost" onClick={() => setEditMode('edit')} disabled={busy !== null}>Edit questions</button>
+        <button type="button" className="btn btn-accent" onClick={() => void confirm()} disabled={busy !== null || editorSaving}>{busy === 'creating' ? 'Creating your form…' : 'Create form →'}</button>
+        <button type="button" className="btn btn-ghost" onClick={openEditor} disabled={busy !== null}>Edit questions</button>
         <button type="button" className="btn btn-ghost" onClick={() => setEditMode('preview')} disabled={busy !== null}>Preview</button>
         <button type="button" className="draft-cancel" onClick={() => void cancel()} disabled={busy !== null}>{busy === 'cancelling' ? 'Discarding…' : 'Cancel'}</button>
       </div>

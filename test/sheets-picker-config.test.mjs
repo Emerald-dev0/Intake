@@ -7,9 +7,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import express from 'express';
-import { readPickerConfig, publicPickerConfig } from '../src/modules/forms/sheets/picker.ts';
+import { readPickerConfig } from '../src/modules/forms/sheets/picker.ts';
 import { createSheetsRouter } from '../src/modules/forms/sheets/routes.ts';
-import { connection, createFakeSheets, createMemorySyncStore, FORM, FORMS_SCOPE, SHEETS_SCOPE } from './helpers/sheets-harness.mjs';
+import { connection, createFakeSheets, createMemorySyncStore, FORM, FORMS_SCOPE } from './helpers/sheets-harness.mjs';
 
 const API_KEY = `AIza${'b'.repeat(35)}`;
 const APP_ID = '123456789012';
@@ -40,18 +40,6 @@ test('a missing or malformed key, or a project name instead of number, turns the
   assert.equal(readPickerConfig({}).apiKey, null);
 });
 
-test('the page gets the public key and a token, and never a client secret', () => {
-  const published = publicPickerConfig(readPickerConfig(READY), { accessToken: 'ya29.short-lived', expiresAt: '2026-11-10T12:00:00.000Z' });
-  assert.deepEqual(Object.keys(published).sort(), ['accessToken', 'apiKey', 'appId', 'tokenExpiresAt']);
-  assert.equal(published.apiKey, API_KEY);
-  assert.equal(JSON.stringify(published).includes('client_secret'), false);
-  assert.equal(JSON.stringify(published).includes('refresh'), false);
-  assert.throws(
-    () => publicPickerConfig(readPickerConfig({}), { accessToken: 'ya29', expiresAt: '2026-11-10T12:00:00.000Z' }),
-    /picker_unavailable/,
-  );
-});
-
 async function withServer(options, fn) {
   const deps = {
     getSession: async () => (options.signedIn === false ? null : { id: 'user-a', email: 'a@intake.test', name: 'Ada' }),
@@ -64,9 +52,9 @@ async function withServer(options, fn) {
     google: { async getForm() { return { items: [] }; } },
     sheets: createFakeSheets().client,
     picker: options.picker ?? readPickerConfig(READY),
+    env: { BETTER_AUTH_URL: 'http://localhost:5173' },
   };
   const app = express();
-  app.use(express.json());
   app.use('/api/forms', createSheetsRouter(deps));
   const server = createServer(app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -78,21 +66,19 @@ async function withServer(options, fn) {
   }
 }
 
-test('a signed-in owner is given a token the chooser can use, and it is never cached', async () => {
+test('a signed-in owner is refused plainly, with no token, until a drive.file-only token exists', async () => {
   await withServer({}, async get => {
     const response = await get(PICKER_PATH);
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 503);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    const body = await response.json();
-    assert.equal(body.apiKey, API_KEY);
-    assert.equal(body.appId, APP_ID);
-    assert.equal(body.accessToken, 'ACCESS_TOKEN', 'the connection’s own short-lived token');
-    assert.ok(body.tokenExpiresAt);
-    assert.equal(JSON.stringify(body).includes('refresh'), false);
+    const text = await response.text();
+    assert.equal(JSON.parse(text).code, 'picker_unavailable');
+    assert.equal(text.includes('ACCESS_TOKEN'), false);
+    assert.equal(text.includes('accessToken'), false);
 
     const status = await (await get(`/api/forms/${FORM.id}/sheets`)).json();
-    assert.equal(status.canPick, true);
-    assert.equal(status.pickerProblem, null);
+    assert.equal(status.canPick, false);
+    assert.match(status.pickerProblem, /not available/);
   });
 });
 
@@ -102,20 +88,19 @@ test('a server without the key answers 503 and the status call says the chooser 
     assert.equal(response.status, 503);
     const body = await response.json();
     assert.equal(body.code, 'picker_unavailable');
-    assert.match(body.error, /GOOGLE_PICKER_API_KEY/);
+    assert.match(body.error, /not available/);
 
     const status = await (await get(`/api/forms/${FORM.id}/sheets`)).json();
     assert.equal(status.canPick, false);
-    assert.match(status.pickerProblem, /GOOGLE_PICKER_API_KEY/);
+    assert.match(status.pickerProblem, /not available/);
   });
 });
 
-test('no token is handed out without the permission, for a foreign form, signed out, or once expired', async () => {
+test('no token is handed out without the permission, for a foreign form, or signed out', async () => {
   const cases = [
     [{ connection: connection({ scopes: ['openid', 'email', FORMS_SCOPE] }) }, 403, 'sheets_scope_required'],
     [{ foreignForm: true }, 404],
     [{ signedIn: false }, 401],
-    [{ connection: connection({ scopes: ['openid', 'email', FORMS_SCOPE, SHEETS_SCOPE], accessTokenExpiresAt: '2020-01-01T00:00:00.000Z' }) }, 409, 'token_expired'],
   ];
   for (const [options, status, code] of cases) {
     await withServer(options, async get => {

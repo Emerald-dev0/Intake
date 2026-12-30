@@ -120,13 +120,39 @@ export function applyPlanBuckets(plan: PlanId, buckets: Record<CreditBucket, num
     daily: bucketEnabled(plan, 'daily') ? (buckets.daily ?? 0) : 0,
     monthly: bucketEnabled(plan, 'monthly') ? (buckets.monthly ?? 0) : 0,
     subscription: bucketEnabled(plan, 'subscription') ? (buckets.subscription ?? 0) : 0,
-    purchased: buckets.purchased ?? 0,
-    promotion: buckets.promotion ?? 0,
+    // A refund can take the raw purchased sum below zero once credits were spent; the
+    // spendable balance never goes below zero, and later grants offset the remainder.
+    purchased: Math.max(0, buckets.purchased ?? 0),
+    promotion: Math.max(0, buckets.promotion ?? 0),
   };
 }
 
+/** Purchased and promotion credits never expire, so they are not keyed by calendar month. */
+export const PURCHASED_PERIOD_KEY = 'purchased';
+export const PROMOTION_PERIOD_KEY = 'promotion';
+
 export function periodKeyFor(bucket: CreditBucket, entitlement: Entitlement, now: Date): string {
-  return bucket === 'daily' ? dailyPeriodKey(now) : monthlyPeriodKey(entitlement, now);
+  if (bucket === 'daily') return dailyPeriodKey(now);
+  if (bucket === 'purchased') return PURCHASED_PERIOD_KEY;
+  if (bucket === 'promotion') return PROMOTION_PERIOD_KEY;
+  return monthlyPeriodKey(entitlement, now);
+}
+
+/**
+ * The plan a user actually gets right now. A stored Pro row stops counting when the
+ * subscription is past due or canceled, or when its period has ended, even if no
+ * webhook or expiry job has run yet. Status 'none' with Pro is a comped account with
+ * no billing record, so it stays Pro until a period end says otherwise.
+ */
+export function effectiveEntitlement(entitlement: Entitlement, now: Date): Entitlement {
+  if (entitlement.plan !== 'pro') return entitlement;
+  if (entitlement.subscriptionStatus === 'past_due' || entitlement.subscriptionStatus === 'canceled') {
+    return { ...entitlement, plan: 'free' };
+  }
+  if (entitlement.currentPeriodEnd && entitlement.currentPeriodEnd.getTime() <= now.getTime()) {
+    return { ...entitlement, plan: 'free', subscriptionStatus: 'canceled' };
+  }
+  return entitlement;
 }
 
 /** What the browser may see: no tokens, no ledger internals. */
@@ -142,7 +168,8 @@ export interface CreditBalance {
   nextMonthlyReset: string;
 }
 
-export function toPublicBalance(entitlement: Entitlement, buckets: Record<CreditBucket, number>, now: Date): CreditBalance {
+export function toPublicBalance(storedEntitlement: Entitlement, buckets: Record<CreditBucket, number>, now: Date): CreditBalance {
+  const entitlement = effectiveEntitlement(storedEntitlement, now);
   const dailyRemaining = Math.max(0, buckets.daily ?? 0);
   // Combined to keep the frontend contract stable.
   const subscriptionRemaining = Math.max(0, buckets.subscription ?? 0);
@@ -165,8 +192,15 @@ export function toPublicBalance(entitlement: Entitlement, buckets: Record<Credit
   };
 }
 
-export function isProActive(entitlement: Pick<Entitlement, 'plan' | 'subscriptionStatus'>): boolean {
-  return entitlement.plan === 'pro' && (entitlement.subscriptionStatus === 'active' || entitlement.subscriptionStatus === 'none');
+export function isProActive(
+  entitlement: Pick<Entitlement, 'plan' | 'subscriptionStatus'> & Partial<Pick<Entitlement, 'currentPeriodStart' | 'currentPeriodEnd'>>,
+  now: Date = new Date(),
+): boolean {
+  const effective = effectiveEntitlement({
+    userId: '', plan: entitlement.plan, subscriptionStatus: entitlement.subscriptionStatus,
+    currentPeriodStart: entitlement.currentPeriodStart ?? null, currentPeriodEnd: entitlement.currentPeriodEnd ?? null,
+  }, now);
+  return effective.plan === 'pro';
 }
 
 export function dayLengthMs(): number {

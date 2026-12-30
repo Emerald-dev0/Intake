@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { safeFormUrl } from '../../shared/forms.ts';
 import { FORM_PROVIDER_LABELS, type FormProvider } from '../../shared/connections.ts';
 import { logSafe } from '../providers/oauth.ts';
-import { editChanges, toFormEditView, type FormEditFailure, type FormEditResult, type FormEditSnapshot, type PublicFormEditDraft } from '../../shared/form-edit.ts';
+import { editChanges, toFormEditView, type FormEditFailure, type FormEditPlan, type FormEditResult, type FormEditSnapshot, type PublicFormEditDraft } from '../../shared/form-edit.ts';
 import type { FormStore } from './store.ts';
 import type { FormsProvider, FormsProviders, LoadedEditableForm } from './provider.ts';
 import type { FormEditDraftRecord, FormEditDraftStore, NewFormEditDraft, StoredEditStatus } from './edit-store.ts';
@@ -10,9 +10,9 @@ import { FormEditError, toFormEditFailure } from './edit-errors.ts';
 import { createFormLogger, newRequestId, type FormLogger } from './logging.ts';
 import { assessFormEditInterpretation, type FormEditInterpreter, type FormEditInterpretationResult } from './interpretation/edit-interpreter.ts';
 import { InterpretationError } from './interpretation/interpreter.ts';
-import type { AiOperationRunner } from '../ai/operations.ts';
+import { hashOperationRequest, OperationKeyConflictError, type AiOperationRunner } from '../ai/operations.ts';
 import { CreditError, type CreditService } from '../credits/service.ts';
-import { costForFormEdit, editComplexity } from '../credits/pricing.ts';
+import { costForFormEdit, editComplexity, MIN_EDIT_COST } from '../credits/pricing.ts';
 import type { PublicOperationCost } from '../../shared/credits.ts';
 
 export type FormEditTarget = { kind: 'record'; formRecordId: string } | { kind: 'url'; formUrl: string };
@@ -139,7 +139,11 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
     return { loaded, formRecordId, provider: providerId };
   }
 
-  async function interpretPlan(input: {
+  // The draft save runs inside execute, before the operation runner charges: a proposal
+  // that fails to save is never charged, and a retry with the same operation id charges
+  // once, when a save finally succeeds. If the charge itself then fails, the saved draft
+  // is rolled back so it cannot be used for free.
+  async function interpretPlan<Saved>(input: {
     userId: string;
     operationType: 'form_edit' | 'form_revise';
     operationId?: string;
@@ -149,7 +153,10 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
     clarification?: string;
     conversationHistory?: string[];
     existingPlan?: { summary: string; operations: unknown };
-  }): Promise<{ result: FormEditInterpretationResult; credits: unknown; operationCost?: PublicOperationCost }> {
+    persist: (plan: FormEditPlan) => Promise<Saved>;
+    rollback: (saved: Saved) => Promise<void>;
+  }): Promise<{ result: FormEditInterpretationResult; saved?: Saved; credits: unknown; operationCost?: PublicOperationCost }> {
+    let saved: Saved | undefined;
     const execute = async (): Promise<{ kind: 'usable'; value: FormEditInterpretationResult; cost: number } | { kind: 'no_result'; value: FormEditInterpretationResult }> => {
       const assessed = assessFormEditInterpretation(await deps.interpreter.interpret({
         current: input.current,
@@ -159,21 +166,34 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
         ...(input.conversationHistory && input.conversationHistory.length > 0 ? { conversationHistory: input.conversationHistory } : {}),
         ...(input.existingPlan ? { existingPlan: input.existingPlan as never } : {}),
       }), input.current);
-      return assessed.status === 'ready'
-        ? { kind: 'usable', value: assessed, cost: costForFormEdit(editComplexity(assessed.plan)) }
-        : { kind: 'no_result', value: assessed };
+      if (assessed.status !== 'ready') return { kind: 'no_result', value: assessed };
+      saved = await input.persist(assessed.plan);
+      return { kind: 'usable', value: assessed, cost: costForFormEdit(editComplexity(assessed.plan)) };
     };
     if (!deps.operations) {
       const outcome = await execute();
-      return { result: outcome.value, credits: undefined };
+      return { result: outcome.value, ...(saved !== undefined ? { saved } : {}), credits: undefined };
     }
     const outcome = await deps.operations.run({
       userId: input.userId,
       operationType: input.operationType,
       operationKey: deps.operations.operationKey(input.operationId),
+      requestHash: hashOperationRequest({
+        provider: input.provider, current: input.current, request: input.request,
+        clarification: input.clarification ?? null, conversationHistory: input.conversationHistory ?? null,
+        existingPlan: input.existingPlan ?? null,
+      }),
+      minimumCost: MIN_EDIT_COST,
       execute,
     });
     if (!outcome.ok) {
+      if (saved !== undefined) {
+        try { await input.rollback(saved); }
+        catch (error) { logSafe('Rolling back an uncharged edit proposal failed', error); }
+      }
+      if (outcome.error instanceof OperationKeyConflictError) {
+        throw new FormEditError({ code: 'invalid_request', message: outcome.error.message, outcome: 'not_applied', retryable: false });
+      }
       if (outcome.error instanceof CreditError) {
         throw new FormEditError({ code: outcome.error.code, message: outcome.error.message, outcome: 'not_applied', retryable: outcome.error.code !== 'insufficient_credits' });
       }
@@ -181,6 +201,7 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
     }
     return {
       result: outcome.value,
+      ...(saved !== undefined ? { saved } : {}),
       credits: outcome.charge.balance,
       operationCost: { credits: outcome.charge.cost, status: outcome.charge.status },
     };
@@ -203,6 +224,17 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
           ...(input.operationId ? { operationId: input.operationId } : {}),
           ...(input.clarification ? { clarification: input.clarification } : {}),
           ...(input.conversationHistory && { conversationHistory: input.conversationHistory }),
+          persist: async plan => {
+            const draftInput: NewFormEditDraft = {
+              id: newId(), userId, provider, providerFormId: loaded.current.providerFormId, formRecordId,
+              externalAccountId: loaded.externalAccountId, current: loaded.current, plan,
+            };
+            try { return await deps.drafts.create(draftInput, now()); }
+            catch {
+              throw new FormEditError({ code: 'storage_unavailable', message: `Intake could not save the proposal. The ${providerLabel(providerId)} form was not changed. Try again.`, outcome: 'not_applied', retryable: true });
+            }
+          },
+          rollback: async savedDraft => { await deps.drafts.discard(userId, savedDraft.id); },
         });
       } catch (error) {
         const failure = error instanceof FormEditError ? error : interpretFailure(error);
@@ -218,15 +250,8 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
         log('form.edit.interpret.unsupported', { requestId, userId, provider, formId: loaded.current.providerFormId, durationMs: Math.round(performance.now() - started) });
         return { ...result, ...(interpreted.operationCost ? { operationCost: interpreted.operationCost } : {}) };
       }
-      const draftInput: NewFormEditDraft = {
-        id: newId(), userId, provider, providerFormId: loaded.current.providerFormId, formRecordId,
-        externalAccountId: loaded.externalAccountId, current: loaded.current, plan: result.plan,
-      };
-      let saved: FormEditDraftRecord;
-      try { saved = await deps.drafts.create(draftInput, now()); }
-      catch {
-        throw new FormEditError({ code: 'storage_unavailable', message: `Intake could not save the proposal. The ${providerLabel(providerId)} form was not changed. Try again.`, outcome: 'not_applied', retryable: true });
-      }
+      const saved = interpreted.saved;
+      if (!saved) throw new FormEditError({ code: 'storage_unavailable', message: `Intake could not save the proposal. The ${providerLabel(providerId)} form was not changed. Try again.`, outcome: 'not_applied', retryable: true });
       log('form.edit.interpret.completed', { requestId, userId, provider, formId: loaded.current.providerFormId, operationCount: result.plan.operations.length, durationMs: Math.round(performance.now() - started) });
       return {
         status: 'ready',
@@ -259,6 +284,16 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
           userId, operationType: 'form_revise', current: latest.current, provider: draft.provider, request: input.request, existingPlan: draft.plan,
           ...(input.operationId ? { operationId: input.operationId } : {}),
           ...(input.clarification ? { clarification: input.clarification } : {}),
+          persist: async plan => {
+            let revised: FormEditDraftRecord | null;
+            try { revised = await deps.drafts.revise(userId, draft.id, draft.version, plan, now()); }
+            catch {
+              throw new FormEditError({ code: 'storage_unavailable', message: `Intake could not save the revised proposal. The ${providerLabel(draft.provider)} form was not changed. Try again.`, outcome: 'not_applied', retryable: true });
+            }
+            if (!revised) throw new FormEditError({ code: 'edit_draft_conflict', message: 'This proposal changed while Intake was revising it. Reload the proposal before continuing.', outcome: 'not_applied', retryable: false });
+            return revised;
+          },
+          rollback: async revised => { await deps.drafts.revise(userId, draft.id, revised.version, draft.plan, now()); },
         });
       } catch (error) {
         const failure = error instanceof FormEditError ? error : interpretFailure(error);
@@ -270,8 +305,8 @@ export function createFormEditEngine(deps: FormEditEngineDeps) {
         log(result.status === 'needs_clarification' ? 'form.edit.interpret.clarification' : 'form.edit.interpret.unsupported', { requestId, userId, provider: draft.provider, formId: draft.providerFormId, durationMs: Math.round(performance.now() - started) });
         return { ...result, ...(interpreted.operationCost ? { operationCost: interpreted.operationCost } : {}) };
       }
-      const updated = await deps.drafts.revise(userId, draft.id, draft.version, result.plan, now());
-      if (!updated) throw new FormEditError({ code: 'edit_draft_conflict', message: 'This proposal changed while Intake was revising it. Reload the proposal before continuing.', outcome: 'not_applied', retryable: false });
+      const updated = interpreted.saved;
+      if (!updated) throw new FormEditError({ code: 'storage_unavailable', message: `Intake could not save the revised proposal. The ${providerLabel(draft.provider)} form was not changed. Try again.`, outcome: 'not_applied', retryable: true });
       log('form.edit.revised', { requestId, userId, provider: draft.provider, formId: draft.providerFormId, operationCount: result.plan.operations.length, version: updated.version });
       return {
         status: 'ready',

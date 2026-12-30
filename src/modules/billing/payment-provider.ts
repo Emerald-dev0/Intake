@@ -26,6 +26,8 @@ export interface CreateCheckoutInput {
 
 export interface PaymentProvider {
   readonly id: string;
+  /** True only for the real adapter with a webhook secret. Webhooks fail closed otherwise. */
+  readonly webhookConfigured: boolean;
   createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession>;
   getCheckoutSession(providerSessionId: string): Promise<CheckoutSession | null>;
   verifyWebhookSignature(rawBody: string, signatureHeader: string): boolean;
@@ -107,6 +109,7 @@ export function createBachsAdapter(config: BachsConfig): PaymentProvider {
 
   return {
     id: 'bachs',
+    webhookConfigured: config.configured && Boolean(config.webhookSecret),
 
     async createCheckout(input) {
       if (!config.configured) {
@@ -194,6 +197,9 @@ export function createBachsAdapter(config: BachsConfig): PaymentProvider {
     parseWebhookEvent(rawBody) {
       try {
         const payload = JSON.parse(rawBody) as Record<string, unknown>;
+        // No event id means no idempotency key. Reject instead of inventing one,
+        // which would make every redelivery look like a new payment.
+        if (typeof payload.id !== 'string' || !payload.id) return null;
         const eventType = typeof payload.type === 'string' ? payload.type : '';
         const data = (payload.data ?? payload) as Record<string, unknown>;
 
@@ -214,7 +220,7 @@ export function createBachsAdapter(config: BachsConfig): PaymentProvider {
           : {};
 
         return {
-          id: typeof payload.id === 'string' ? payload.id : randomUUID(),
+          id: payload.id,
           type: eventType,
           transactionId,
           amountCents,
@@ -289,6 +295,7 @@ export function createMemoryPaymentProvider(): MemoryPaymentProvider {
 
   return {
     id: 'memory',
+    webhookConfigured: false,
 
     async createCheckout(input) {
       const providerSessionId = `mem_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -311,12 +318,15 @@ export function createMemoryPaymentProvider(): MemoryPaymentProvider {
     },
 
     verifyWebhookSignature(_rawBody, _signatureHeader) {
-      return true;
+      // The memory provider is for local checkout simulation only. It must never
+      // authenticate a webhook, or an unconfigured deploy accepts forged payments.
+      return false;
     },
 
     parseWebhookEvent(rawBody) {
       try {
-        return JSON.parse(rawBody) as WebhookEvent;
+        const event = JSON.parse(rawBody) as WebhookEvent;
+        return typeof event.id === 'string' && event.id ? event : null;
       } catch {
         return null;
       }

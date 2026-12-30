@@ -245,6 +245,8 @@ export function createBillingRouter(options: BillingRouterOptions): Router {
   return router;
 }
 
+export const WEBHOOK_BODY_LIMIT_BYTES = 64 * 1024;
+
 export function createBachsWebhookRouter(options: {
   billing: BillingService;
   paymentProvider: PaymentProvider;
@@ -252,7 +254,14 @@ export function createBachsWebhookRouter(options: {
   const router = Router();
 
   // Needs the raw body for signature verification: mount with no JSON middleware before it.
-  router.post('/', express_rawJson(), async (req, res) => {
+  router.post('/', (_req, res, next) => {
+    // Fail closed: without the real adapter and its secret there is no webhook,
+    // whatever the provider fallback would have accepted.
+    if (options.paymentProvider.webhookConfigured !== true) {
+      return res.status(503).json({ error: 'webhook_not_configured' });
+    }
+    next();
+  }, express_rawJson(), async (req, res) => {
     const rawBody = rawBodies.get(req) ?? '';
     const signature = req.headers['x-bachs-signature'] as string | undefined;
 
@@ -291,10 +300,26 @@ function invoiceDescription(purpose: string, metadata: Record<string, unknown>):
 
 /** Bachs signs the raw bytes, so the body must not be altered. */
 function express_rawJson() {
-  return (req: import('express').Request, _res: import('express').Response, next: import('express').NextFunction) => {
+  return (req: import('express').Request, res: import('express').Response, next: import('express').NextFunction) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      // Cap while streaming, before signature verification, so an unauthenticated
+      // caller cannot make the server buffer an unbounded body. Past the cap the
+      // bytes are drained and discarded, never stored.
+      if (size > WEBHOOK_BODY_LIMIT_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (tooLarge) {
+        return res.status(413).json({ error: 'body_too_large' });
+      }
       const raw = Buffer.concat(chunks).toString('utf8');
       rawBodies.set(req, raw);
       try {
